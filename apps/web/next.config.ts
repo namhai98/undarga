@@ -58,6 +58,9 @@ const nextConfig: NextConfig = {
   // Do not advertise the framework version to every visitor.
   poweredByHeader: false,
 
+  // `next upgrade --agent` keeps this app on security releases of Next.js.
+  experimental: { agentUpgrade: 'security' },
+
   async headers() {
     return [{ source: '/:path*', headers: securityHeaders() }];
   },

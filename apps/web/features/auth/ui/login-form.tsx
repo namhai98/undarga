@@ -99,8 +99,8 @@ export function LoginForm({ next, email: prefill }: { next?: string; email?: str
         // `role="alert"` so a screen reader announces it — a sighted user sees
         // the box appear, and this is the equivalent.
         <Alert variant="destructive" role="alert">
-          <AlertTitle>{failure.title}</AlertTitle>
-          <AlertDescription>{failure.detail}</AlertDescription>
+          <AlertTitle>{t(failure.title)}</AlertTitle>
+          <AlertDescription>{t(failure.detail)}</AlertDescription>
         </Alert>
       ) : null}
 

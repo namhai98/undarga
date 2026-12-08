@@ -18,6 +18,7 @@ import { IdentityRepository } from './identity.repository';
 import { PasswordService } from './password.service';
 import { PlatformMfaService } from './platform-mfa.service';
 import { SessionDenyList } from './session-deny-list';
+import { LoginAttemptsService } from './login-attempts.service';
 import { TokenHashService } from './token-hash.service';
 import { TokenService } from './token.service';
 import type { IssuedTokens } from './token.types';
@@ -74,6 +75,7 @@ export class AuthService {
     private readonly config: AppConfig,
     private readonly audit: AuditService,
     private readonly mfa: PlatformMfaService,
+    private readonly attempts: LoginAttemptsService,
   ) {}
 
   // -------------------------------------------------------------------------
@@ -85,18 +87,27 @@ export class AuthService {
     password: string,
     meta: { ipAddress?: string; userAgent?: string } = {},
   ): Promise<AuthenticatedSession> {
-    const user = await this.identity.findStaffByEmail(normalizeEmail(email));
+    const normalized = normalizeEmail(email);
+    // Before anything is looked up: the limits depend only on who is asking and
+    // what they typed, so being slowed down says nothing about the account.
+    await this.attempts.assertAllowed('staff', normalized, meta.ipAddress);
+
+    const user = await this.identity.findStaffByEmail(normalized);
 
     // Every failure below raises the identical error. "No such user", "wrong
-    // password", "account disabled" and "locked out" are indistinguishable to
-    // the caller, so the login endpoint cannot be used to enumerate accounts.
-    // The password is still verified against a dummy hash when the user does
-    // not exist (see PasswordService.verify) so the timing matches too.
+    // password", "account disabled" and "administratively locked" are
+    // indistinguishable to the caller, so the login endpoint cannot be used to
+    // enumerate accounts. The password is still verified against a dummy hash
+    // when the user does not exist (see PasswordService.verify) so the timing
+    // matches too.
     if (!user) {
       await this.passwords.verify(null, password);
+      await this.attempts.recordFailure('staff', normalized, meta.ipAddress);
       throw new InvalidCredentialsError();
     }
 
+    // Only ever set by an operator. Wrong passwords no longer lock an account:
+    // that let anyone who knew an email keep its owner out (LoginAttemptsService).
     if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
       await this.passwords.verify(null, password);
       throw new InvalidCredentialsError();
@@ -104,6 +115,7 @@ export class AuthService {
 
     const ok = await this.passwords.verify(user.passwordHash, password);
     if (!ok) {
+      await this.attempts.recordFailure('staff', normalized, meta.ipAddress);
       await this.identity.recordStaffLoginFailure(user.id);
       // Platform-level, about a known account: the trail that shows someone
       // guessing at it. The attempt proves nothing about who made it.
@@ -120,6 +132,7 @@ export class AuthService {
     }
 
     await this.identity.recordStaffLoginSuccess(user.id);
+    await this.attempts.recordSuccess('staff', normalized, meta.ipAddress);
 
     const memberships = await this.directory.listMembershipsForUser(user.id);
     // Deterministic default so a single-company user never sees a picker. A
@@ -332,15 +345,20 @@ export class AuthService {
     meta: { ipAddress?: string; userAgent?: string } = {},
     mfaCode?: string,
   ): Promise<IssuedTokens> {
-    const user = await this.identity.findPlatformUserByEmail(normalizeEmail(email));
+    const normalized = normalizeEmail(email);
+    await this.attempts.assertAllowed('platform', normalized, meta.ipAddress);
+
+    const user = await this.identity.findPlatformUserByEmail(normalized);
 
     if (!user) {
       await this.passwords.verify(null, password);
+      await this.attempts.recordFailure('platform', normalized, meta.ipAddress);
       throw new InvalidCredentialsError();
     }
 
-    // Locked out: the same error and the same work as a wrong password, so the
-    // response says nothing about whether the account exists or is locked.
+    // An operator-set lock: the same error and the same work as a wrong
+    // password, so the response says nothing about the account. Failed
+    // sign-ins do not set it (LoginAttemptsService slows the caller instead).
     if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
       await this.passwords.verify(null, password);
       throw new InvalidCredentialsError();
@@ -348,6 +366,7 @@ export class AuthService {
 
     const ok = await this.passwords.verify(user.passwordHash, password);
     if (!ok) {
+      await this.attempts.recordFailure('platform', normalized, meta.ipAddress);
       await this.identity.recordPlatformLoginFailure(user.id);
       this.logger.warn(`Failed platform sign-in for operator ${user.id}`);
       await this.audit.recordAs(ANONYMOUS, {
@@ -365,6 +384,8 @@ export class AuthService {
       // Only reached with the right password, so this says nothing to a guesser.
       if (!mfaCode) throw new MfaRequiredError();
       if (!(await this.mfa.verify(user, mfaCode))) {
+        // A wrong code is a wrong guess: it is slowed exactly like a password.
+        await this.attempts.recordFailure('platform', normalized, meta.ipAddress);
         await this.identity.recordPlatformLoginFailure(user.id);
         await this.audit.recordAs(ANONYMOUS, {
           action: 'platform.mfa_failed',
@@ -383,6 +404,7 @@ export class AuthService {
     }
 
     await this.identity.recordPlatformLogin(user.id);
+    await this.attempts.recordSuccess('platform', normalized, meta.ipAddress);
 
     const refreshToken = this.hashes.generate();
     const session = await this.identity.createPlatformSession({

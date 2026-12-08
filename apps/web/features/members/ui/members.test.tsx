@@ -159,6 +159,66 @@ describe('MembersPage', () => {
     );
   });
 
+  it('says the link was emailed, and shows no link, when the server returns none (production)', async () => {
+    const created = {
+      id: 'inv-1',
+      email: 'new@example.com',
+      status: 'PENDING',
+      roles: [{ key: 'RECEPTIONIST', name: 'Receptionist' }],
+      expiresAt: '2026-12-01T00:00:00.000Z',
+      createdAt: '2026-11-24T00:00:00.000Z',
+    };
+    const fetchMock = routes((url, init) =>
+      url.includes('/members/invitations') && init?.method === 'POST'
+        ? json(envelope({ ...created, delivery: 'EMAILED' }), 201)
+        : undefined,
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    renderWithProviders(<MembersPage />, {
+      session: session(['member:read', 'member:invite']),
+    });
+
+    await user.type(await screen.findByLabelText('Email'), 'new@example.com');
+    await waitFor(() => expect(screen.getByLabelText('Role')).toHaveValue('RECEPTIONIST'));
+    await user.click(screen.getByRole('button', { name: 'Create invitation' }));
+
+    const status = await screen.findByRole('status');
+    expect(status).toHaveTextContent('An invitation link was emailed to new@example.com');
+    expect(screen.queryByLabelText('Invitation link')).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('token=');
+  });
+
+  it('says so when the invitation email could not be sent', async () => {
+    const fetchMock = routes((url, init) =>
+      url.includes('/members/invitations') && init?.method === 'POST'
+        ? json(
+            envelope({
+              id: 'inv-1',
+              email: 'new@example.com',
+              status: 'PENDING',
+              roles: [{ key: 'RECEPTIONIST', name: 'Receptionist' }],
+              expiresAt: '2026-12-01T00:00:00.000Z',
+              createdAt: '2026-11-24T00:00:00.000Z',
+              delivery: 'NOT_SENT',
+            }),
+            201,
+          )
+        : undefined,
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    renderWithProviders(<MembersPage />, {
+      session: session(['member:read', 'member:invite']),
+    });
+
+    await user.type(await screen.findByLabelText('Email'), 'new@example.com');
+    await waitFor(() => expect(screen.getByLabelText('Role')).toHaveValue('RECEPTIONIST'));
+    await user.click(screen.getByRole('button', { name: 'Create invitation' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be sent');
+  });
+
   it('tells someone without member:read that they cannot see members', () => {
     vi.stubGlobal('fetch', routes());
     renderWithProviders(<MembersPage />, { session: session([]) });

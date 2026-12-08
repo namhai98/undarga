@@ -1,5 +1,6 @@
 import { Global, Module } from '@nestjs/common';
 import { DatabaseModule } from '../database/database.module';
+import { TokenHashService } from '../auth/token-hash.service';
 import { CompanyProvisioningService } from './companies/company-provisioning.service';
 import { PlatformCompaniesController } from './companies/platform-companies.controller';
 import { PlatformAdminController } from './platform-admin.controller';
@@ -20,7 +21,14 @@ import { PlatformIdentityService } from './platform-identity.service';
 @Module({
   imports: [DatabaseModule],
   controllers: [PlatformCompaniesController, PlatformAdminController],
-  providers: [PlatformIdentityService, CompanyProvisioningService, PlatformAdminService],
+  // TokenHashService is stateless (config only); importing AuthModule for it
+  // would be a cycle, since AuthModule imports this module.
+  providers: [
+    PlatformIdentityService,
+    CompanyProvisioningService,
+    PlatformAdminService,
+    TokenHashService,
+  ],
   // CompanyProvisioningService is exported for self-serve onboarding, which
   // creates a company through the same transaction (docs/ONBOARDING.md).
   exports: [PlatformIdentityService, PlatformAdminService, CompanyProvisioningService],

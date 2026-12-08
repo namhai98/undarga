@@ -12,9 +12,10 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useCan } from '@/features/auth';
 import { useBranches } from '@/features/branches';
 import { useServices } from '@/features/catalog';
-import { useCompany } from '@/features/companies';
+import { useBusinessTimezone, useCompany } from '@/features/companies';
 import { useEmployees } from '@/features/employees';
 import { currencyFormat } from '@/lib/currency';
+import { isoToWall, wallToIso } from '@/lib/zoned';
 import { ApiError } from '@/services/api-error';
 import type {
   DiscountType,
@@ -463,10 +464,15 @@ function PromotionForm({
       ? minorToDecimalString(promotion.discountAmountMinor, format.minorUnit)
       : '',
   );
+  // Calendar days of the BUSINESS: a promotion "from the 10th" starts when the
+  // 10th does where the business is, not at midnight UTC (08:00 in Ulaanbaatar).
+  const timezone = useBusinessTimezone();
   const [startsAt, setStartsAt] = useState(
-    (promotion?.startsAt ?? new Date().toISOString()).slice(0, 10),
+    isoToWall(promotion?.startsAt ?? new Date().toISOString(), timezone).slice(0, 10),
   );
-  const [endsAt, setEndsAt] = useState(promotion?.endsAt?.slice(0, 10) ?? '');
+  const [endsAt, setEndsAt] = useState(
+    promotion?.endsAt ? isoToWall(promotion.endsAt, timezone).slice(0, 10) : '',
+  );
   const [maxRedemptions, setMaxRedemptions] = useState(
     promotion?.maxRedemptions ? String(promotion.maxRedemptions) : '',
   );
@@ -476,6 +482,8 @@ function PromotionForm({
       : '',
   );
   const [isAutoApply, setIsAutoApply] = useState(promotion?.isAutoApply ?? false);
+  // Off unless someone turns it on: a promotion does not combine by default.
+  const [isStackable, setIsStackable] = useState(promotion?.isStackable ?? false);
   const [code, setCode] = useState(promotion?.code ?? '');
   const [perCustomer, setPerCustomer] = useState(
     promotion?.maxRedemptionsPerCustomer ? String(promotion.maxRedemptionsPerCustomer) : '',
@@ -528,13 +536,14 @@ function PromotionForm({
       discountType,
       ...(discountValueBps !== undefined ? { discountValueBps } : {}),
       ...(discountAmountMinor !== undefined ? { discountAmountMinor } : {}),
-      startsAt: new Date(`${startsAt}T00:00:00.000Z`).toISOString(),
-      endsAt: endsAt ? new Date(`${endsAt}T00:00:00.000Z`).toISOString() : null,
+      startsAt: wallToIso(startsAt, timezone),
+      endsAt: endsAt ? wallToIso(endsAt, timezone) : null,
       minPurchaseMinor: minPurchase ? decimalToMinorString(minPurchase, format.minorUnit) : null,
       maxRedemptions: maxRedemptions ? Number(maxRedemptions) : null,
       maxRedemptionsPerCustomer: perCustomer ? Number(perCustomer) : null,
       // A code-only promotion is never automatic; the server enforces it too.
       isAutoApply: normalisedCode ? false : isAutoApply,
+      isStackable,
       code: normalisedCode || null,
       serviceIds,
       branchIds,
@@ -730,6 +739,26 @@ function PromotionForm({
           <p className="text-muted-foreground text-xs">
             {t('The till offers the best eligible automatic discount without anyone naming it.')}
             {code.trim() ? t(' Not available for a promotion with a code.') : ''}
+          </p>
+        </div>
+      </div>
+
+      <div className="flex items-start gap-2.5">
+        <input
+          id="promo-stackable"
+          type="checkbox"
+          checked={isStackable}
+          className="border-input accent-primary mt-0.5 size-4 rounded"
+          onChange={(e) => setIsStackable(e.target.checked)}
+        />
+        <div className="grid gap-0.5">
+          <Label htmlFor="promo-stackable" className="font-normal">
+            {t('Can be combined with other promotions')}
+          </Label>
+          <p className="text-muted-foreground text-xs">
+            {t(
+              'Two promotions apply to one booking only when both allow it. Left off, this one is always used alone.',
+            )}
           </p>
         </div>
       </div>

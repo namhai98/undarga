@@ -2,11 +2,13 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
+import { LoginAttemptsService } from '../auth/login-attempts.service';
 import { SessionDenyList } from '../auth/session-deny-list';
 import { TokenHashService } from '../auth/token-hash.service';
 import { TokenService } from '../auth/token.service';
 import {
   ConflictError,
+  OwnershipConfirmationRequiredError,
   RefreshTokenReusedError,
   SessionRevokedError,
   SignInCodeInvalidError,
@@ -25,6 +27,18 @@ const CODE_TTL_MS = 10 * 60_000;
 const MAX_ATTEMPTS = 5;
 /** Codes per customer per hour; more is silently not sent. */
 const MAX_CODES_PER_HOUR = 5;
+/** A new code is not sent sooner than this after the last one. */
+const RESEND_COOLDOWN_MS = 30_000;
+/**
+ * Wrong guesses per customer per hour, ACROSS codes. Without it a fresh code
+ * bought five more guesses: 25 an hour, for ever. With it the hourly chance of
+ * guessing a 6-digit code is 10 in 10^6, however many codes are requested and
+ * from however many addresses.
+ */
+const MAX_FAILED_PER_HOUR = 10;
+/** Code requests one address may make per hour, for any email. */
+const MAX_REQUESTS_PER_ADDRESS_PER_HOUR = 30;
+const HOUR_MS = 3_600_000;
 
 export interface CustomerSessionTokens {
   accessToken: string;
@@ -68,11 +82,19 @@ export class CustomerAuthService {
     private readonly mailer: MailerService,
     private readonly config: AppConfig,
     private readonly audit: AuditService,
+    private readonly attempts: LoginAttemptsService,
   ) {}
 
-  async requestCode(slug: string, email: string) {
+  async requestCode(slug: string, email: string, meta: { ipAddress?: string } = {}) {
     const company = await this.company(slug);
     const now = new Date();
+    const answer = { sent: true as const, expiresInSeconds: CODE_TTL_MS / 1000 };
+
+    // One address asking for codes for many emails is harvesting or spamming.
+    // Silently: the answer never says whether anything was sent.
+    if (!(await this.attempts.take('otp-request', meta.ipAddress ?? 'unknown', MAX_REQUESTS_PER_ADDRESS_PER_HOUR, HOUR_MS / 1000))) {
+      return answer;
+    }
 
     const issued = await this.db.runInCompany(company.id, async (tx) => {
       const customer = await tx.companyCustomer.findFirst({
@@ -81,14 +103,27 @@ export class CustomerAuthService {
       });
       if (!customer) return null;
 
-      const recent = await tx.customerLoginCode.count({
+      // Serialise per customer: two requests at once must not both pass the
+      // counts below.
+      await tx.$queryRaw`SELECT id FROM company_customer WHERE id = ${customer.id}::uuid AND company_id = ${company.id}::uuid FOR UPDATE`;
+
+      const recent = await tx.customerLoginCode.findMany({
         where: {
           companyId: company.id,
           companyCustomerId: customer.id,
-          createdAt: { gte: new Date(now.getTime() - 3_600_000) },
+          createdAt: { gte: new Date(now.getTime() - HOUR_MS) },
         },
+        select: { createdAt: true, attempts: true },
+        orderBy: { createdAt: 'desc' },
       });
-      if (recent >= MAX_CODES_PER_HOUR) return null;
+      if (recent.length >= MAX_CODES_PER_HOUR) return null;
+      // Resend cooldown: asking again straight away changes nothing, so the
+      // code already in the inbox keeps working.
+      if (recent[0] && now.getTime() - recent[0].createdAt.getTime() < RESEND_COOLDOWN_MS) {
+        return null;
+      }
+      // Guessed out for this hour: a new code would only buy more guesses.
+      if (recent.reduce((sum, c) => sum + c.attempts, 0) >= MAX_FAILED_PER_HOUR) return null;
 
       // One live code at a time: a new request voids the previous one.
       await tx.customerLoginCode.updateMany({
@@ -109,16 +144,22 @@ export class CustomerAuthService {
     });
 
     if (issued) {
-      await this.mailer.sendCustomerSignInCode({
-        to: email,
-        companyName: company.name,
-        code: issued.code,
-        expiresAt: issued.expiresAt,
-      });
+      // Not awaited: the send only happens for a real customer, and its
+      // duration would otherwise tell an anonymous caller which addresses are.
+      void this.mailer
+        .sendCustomerSignInCode({
+          to: email,
+          companyName: company.name,
+          code: issued.code,
+          expiresAt: issued.expiresAt,
+        })
+        .catch((error: unknown) =>
+          this.logger.error(`Could not send a sign-in code: ${(error as Error).message}`),
+        );
     }
     // The same answer either way: whether this address is a customer here is
     // not something an anonymous caller learns.
-    return { sent: true, expiresInSeconds: CODE_TTL_MS / 1000 };
+    return answer;
   }
 
   async verify(
@@ -126,9 +167,14 @@ export class CustomerAuthService {
     email: string,
     code: string,
     meta: { ipAddress?: string; userAgent?: string },
+    phone?: string,
   ): Promise<CustomerSessionTokens> {
     const company = await this.company(slug);
     const now = new Date();
+    // Keyed on the caller and what they typed (per business), never on whether
+    // the email is a customer: a refusal here reveals nothing.
+    const limiterKey = `${company.id}:${email}`;
+    await this.attempts.assertAllowed('customer', limiterKey, meta.ipAddress);
 
     // Decided inside the transaction, thrown after it — so a wrong guess still
     // COMMITS its attempt count instead of rolling it back with the error.
@@ -140,10 +186,27 @@ export class CustomerAuthService {
           firstName: true,
           lastName: true,
           email: true,
+          phone: true,
           customerIdentityId: true,
+          emailOwnershipPending: true,
         },
       });
       if (!customer) return null;
+
+      // One verification at a time per customer, so the cumulative count below
+      // cannot be outrun by parallel guesses.
+      await tx.$queryRaw`SELECT id FROM company_customer WHERE id = ${customer.id}::uuid AND company_id = ${company.id}::uuid FOR UPDATE`;
+
+      // Across every code of the last hour, not just the live one.
+      const failed = await tx.customerLoginCode.aggregate({
+        where: {
+          companyId: company.id,
+          companyCustomerId: customer.id,
+          createdAt: { gte: new Date(now.getTime() - HOUR_MS) },
+        },
+        _sum: { attempts: true },
+      });
+      if ((failed._sum.attempts ?? 0) >= MAX_FAILED_PER_HOUR) return null;
 
       const live = await tx.customerLoginCode.findFirst({
         where: {
@@ -159,7 +222,17 @@ export class CustomerAuthService {
       // Every write below is conditional and counts in the database, never from
       // the value read above: parallel guesses all read the same `attempts`,
       // and a read-then-write would let them overwrite one another's count.
-      if (!this.hashes.matches(`customer-code:${customer.id}:${code}`, live.codeHash)) {
+      // An unproven email needs the booking's phone number as well. A wrong
+      // number is a wrong guess and is counted exactly like a wrong code.
+      const needsPhone = customer.emailOwnershipPending && !customer.customerIdentityId;
+      const codeRight = this.hashes.matches(`customer-code:${customer.id}:${code}`, live.codeHash);
+      if (codeRight && needsPhone && phone === undefined) {
+        // Not consumed and not counted: the same code is sent again with the
+        // phone number. Says only what the mailbox already shows.
+        return 'NEEDS_PHONE' as const;
+      }
+
+      if (!codeRight || (needsPhone && !samePhone(phone, customer.phone))) {
         await tx.customerLoginCode.updateMany({
           where: { id: live.id, companyId: company.id, consumedAt: null },
           data: { attempts: { increment: 1 } },
@@ -188,10 +261,21 @@ export class CustomerAuthService {
         data: { consumedAt: now },
       });
       if (consumed.count === 0) return null;
+
+      // The mailbox is proved (and, where it was needed, so is the booking).
+      await tx.companyCustomer.updateMany({
+        where: { id: customer.id, companyId: company.id },
+        data: { emailVerifiedAt: now, emailOwnershipPending: false },
+      });
       return customer;
     });
 
-    if (!outcome) throw new SignInCodeInvalidError();
+    if (outcome === 'NEEDS_PHONE') throw new OwnershipConfirmationRequiredError();
+    if (!outcome) {
+      await this.attempts.recordFailure('customer', limiterKey, meta.ipAddress);
+      throw new SignInCodeInvalidError();
+    }
+    await this.attempts.recordSuccess('customer', limiterKey, meta.ipAddress);
     const name = [outcome.firstName, outcome.lastName].filter(Boolean).join(' ');
 
     // The person behind the record. A record already linked keeps its identity;
@@ -430,4 +514,17 @@ export class CustomerAuthService {
       expiresIn: this.config.auth.jwtAccessTtlSeconds,
     };
   }
+}
+
+/**
+ * Whether two phone numbers are the same line, however they were typed:
+ * punctuation is ignored, and a number with its country code matches the same
+ * number without one (at least eight digits must agree).
+ */
+export function samePhone(given: string | undefined, onFile: string | null): boolean {
+  if (!given || !onFile) return false;
+  const a = given.replace(/\D/g, '');
+  const b = onFile.replace(/\D/g, '');
+  if (a.length < 8 || b.length < 8) return a.length > 0 && a === b;
+  return a === b || a.endsWith(b) || b.endsWith(a);
 }

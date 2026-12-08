@@ -13,6 +13,7 @@ import { IdentityRepository } from './identity.repository';
 import { normalizeEmail } from './normalize-email';
 import { PasswordService } from './password.service';
 import { SessionDenyList } from './session-deny-list';
+import { LoginAttemptsService } from './login-attempts.service';
 import { TokenHashService } from './token-hash.service';
 import { UserTokenRepository } from './user-token.repository';
 
@@ -50,6 +51,7 @@ export class AccountService {
     private readonly mailer: MailerService,
     private readonly audit: AuditService,
     private readonly config: AppConfig,
+    private readonly attempts: LoginAttemptsService,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -127,7 +129,7 @@ export class AccountService {
    * credential while leaving the sessions it created alive would defeat the
    * point of resetting it.
    */
-  async resetPassword(token: string, newPassword: string): Promise<void> {
+  async resetPassword(token: string, newPassword: string, ipAddress?: string): Promise<void> {
     this.assertPasswordPolicy(newPassword);
 
     const record = await this.consumeToken(token, 'PASSWORD_RESET');
@@ -140,6 +142,12 @@ export class AccountService {
     await this.tokens.consumeAllFor(record.userAccountId, 'PASSWORD_RESET');
 
     await this.revokeEverySession(record.userAccountId);
+
+    // Holding the reset link proves the mailbox. If the email is being
+    // hammered from elsewhere, this is how its owner gets back in: their
+    // address is let past the email-wide ceiling. Password (and MFA) still apply.
+    const account = await this.identity.findStaffById(record.userAccountId);
+    if (account) await this.attempts.trust('staff', account.email, ipAddress);
 
     await this.audit.record({
       action: 'auth.password_reset',
@@ -232,10 +240,8 @@ export class AccountService {
    * stops the next REFRESH; the deny list stops the access token that is
    * already issued and otherwise valid for up to fifteen more minutes.
    *
-   * The deny list is per-replica — the known limitation recorded in
-   * docs/MULTI-TENANCY.md. Behind more than one instance, revocation is
-   * immediate on the replica that handled the request and takes effect
-   * elsewhere at the next refresh.
+   * The deny list is shared through Redis and backed by the session row, so
+   * the revocation holds on every replica (see SessionDenyList).
    */
   private async revokeEverySession(userAccountId: string, except?: string): Promise<number> {
     const revoked = await this.identity.revokeAllStaffSessions(userAccountId, except);
@@ -293,12 +299,20 @@ export class AccountService {
       expiresAt,
     });
 
-    await this.mailer.sendAccountLink({
-      to: email,
-      kind: purpose === 'PASSWORD_RESET' ? 'password-reset' : 'email-verification',
-      link: this.linkFor(purpose, token),
-      expiresAt,
-    });
+    // Not awaited. The provider round trip takes tens to hundreds of
+    // milliseconds and only happens when the account exists, so waiting for it
+    // would let a caller sort a list of addresses by response time — the very
+    // thing the identical answer is there to prevent.
+    void this.mailer
+      .sendAccountLink({
+        to: email,
+        kind: purpose === 'PASSWORD_RESET' ? 'password-reset' : 'email-verification',
+        link: this.linkFor(purpose, token),
+        expiresAt,
+      })
+      .catch((error: unknown) =>
+        this.logger.error(`Could not send the ${purpose} link: ${(error as Error).message}`),
+      );
 
     await this.audit.record({
       action:

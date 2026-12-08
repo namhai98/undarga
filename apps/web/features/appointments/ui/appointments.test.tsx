@@ -125,6 +125,48 @@ describe('SlotPicker', () => {
     expect(url).toContain('excludeAppointmentId=appt-9');
   });
 
+  it('does not let the previous day’s times be picked while the next day loads', async () => {
+    let answerNextDay: (r: Response) => void = () => undefined;
+    const fetchMock = vi.fn((input: unknown) => {
+      if (String(input).includes('date=2026-10-07')) {
+        return new Promise<Response>((resolve) => (answerNextDay = resolve));
+      }
+      return Promise.resolve(json(envelope(day([slot('09:00')]))));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const onSelect = vi.fn();
+    const user = userEvent.setup();
+    const picker = (date: string) => (
+      <SlotPicker branchId="br-1" serviceId="svc-1" date={date} selected={null} onSelect={onSelect} />
+    );
+
+    const view = renderWithProviders(picker('2026-10-06'), {
+      session: session(['availability:read']),
+    });
+    expect(await screen.findByRole('radio', { name: '09:00' })).toBeEnabled();
+
+    // The date changes. The 6th's times stay on screen, but cannot be booked.
+    view.rerender(picker('2026-10-07'));
+    const stale = screen.getByRole('radio', { name: '09:00' });
+    expect(stale).toBeDisabled();
+    await user.click(stale);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // The 7th answers: its own times are offered, and they work.
+    answerNextDay(
+      json(
+        envelope({
+          ...day([{ ...slot('11:00'), startAt: '2026-10-07T11:00:00+08:00' }]),
+          date: '2026-10-07',
+        }),
+      ),
+    );
+    await user.click(await screen.findByRole('radio', { name: '11:00' }));
+    expect(onSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ startAt: '2026-10-07T11:00:00+08:00' }),
+    );
+  });
+
   it('explains a structurally empty day', async () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(json(envelope(day([], 'BRANCH_CLOSED'))))));
 

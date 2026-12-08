@@ -46,6 +46,13 @@ interface QPayCheckResponse {
 }
 
 /**
+ * The request may or may not have taken effect: it timed out, the connection
+ * dropped, or QPay answered 5xx. Still a PaymentProviderError to every caller
+ * that only needs "it did not work"; refunds tell the two apart.
+ */
+export class ProviderNoAnswerError extends PaymentProviderError {}
+
+/**
  * QPay merchant API v2 (Mongolia). MNT only.
  *
  *   createPayment  POST   /v2/invoice           a QR + bank-app links
@@ -175,6 +182,10 @@ export class QPayProvider implements PaymentProvider {
       );
       return { status: 'SUCCEEDED', providerRefundId: request.providerPaymentId };
     } catch (error) {
+      // No answer (timeout, dropped connection, 5xx) is not a decline: QPay may
+      // have refunded it. Let the caller hold the refund and read the state
+      // back, rather than book "nothing was refunded".
+      if (error instanceof ProviderNoAnswerError) throw error;
       if (error instanceof PaymentProviderError) {
         return { status: 'FAILED', failureReason: 'QPay declined the refund.' };
       }
@@ -234,7 +245,7 @@ export class QPayProvider implements PaymentProvider {
       });
     } catch (error) {
       this.logger.error(`QPay ${operation} failed: ${(error as Error).name}`);
-      throw new PaymentProviderError();
+      throw new ProviderNoAnswerError();
     }
 
     if (response.status === 401 && !retried) {
@@ -243,7 +254,8 @@ export class QPayProvider implements PaymentProvider {
     }
     if (!response.ok) {
       this.logger.error(`QPay ${operation} returned HTTP ${response.status}.`);
-      throw new PaymentProviderError();
+      // A 5xx says nothing about whether the request took effect.
+      throw response.status >= 500 ? new ProviderNoAnswerError() : new PaymentProviderError();
     }
     const text = await response.text();
     return (text ? JSON.parse(text) : null) as T;

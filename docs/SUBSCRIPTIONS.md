@@ -108,3 +108,15 @@ Connected in [PAYMENTS.md](./PAYMENTS.md):
   stays PAID and the subscription is not changed.
 - `GRACE` and `SUSPENDED` statuses remain reserved for a provider-managed
   dunning flow, which QPay does not have.
+
+## Overdue accounts: pay first (December 2026)
+
+A company with an unpaid, overdue invoice cannot get a fresh paid period by
+changing plan or reactivating. Either action issues the new invoice due
+immediately, voids the older open ones, and leaves the subscription `PAST_DUE`
+(inside the grace period) or `EXPIRED` until that invoice is paid; payment then
+activates it as before. Free plans and accounts in good standing are unchanged.
+Cancelling while past due ends access at the end of the grace period, not the
+billing period. A platform extension of an expired subscription also moves its
+overdue invoices' due date, so the hourly sweep does not expire it again.
+Bringing a terminated employee back counts against the plan's employee limit.

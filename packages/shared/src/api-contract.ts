@@ -185,9 +185,15 @@ export const API_ERROR_CODES = [
    * deadline passed.
    */
   'CUSTOMER_ACTION_NOT_ALLOWED',
+  /** Right code, unproven email: the booking's phone number is needed too. */
+  'OWNERSHIP_CONFIRMATION_REQUIRED',
   // online payments
   /** No payment provider is configured, or it cannot take this currency. */
   'PAYMENTS_UNAVAILABLE',
+  /** A dependency the request cannot be safely served without is down. Retry. */
+  'SERVICE_UNAVAILABLE',
+  /** Sign-in is being slowed for this caller; details.retryAfterSeconds. */
+  'TOO_MANY_ATTEMPTS',
   // notifications
   /** Company provider settings need SECRETS_ENCRYPTION_KEY on the server. */
   'NOTIFICATION_PROVIDERS_UNAVAILABLE',

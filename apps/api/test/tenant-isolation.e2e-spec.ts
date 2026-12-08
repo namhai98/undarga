@@ -1,5 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
+import { Prisma } from '@prisma/client';
+import { TenantPrismaService } from '../src/database/tenant-prisma.service';
 import { TenantJobRunner, type TenantJob } from '../src/jobs/tenant-job.runner';
 import { RequestContextService } from '../src/tenancy/context/request-context.service';
 import { MembershipService } from '../src/tenancy/membership/membership.service';
@@ -584,5 +586,96 @@ describe('tenant isolation', () => {
 
       expect(res.body.error.code).toBe('TENANT_UNRESOLVED');
     });
+  });
+  // ===========================================================================
+  // Least privilege on the global identity tables (database level)
+  // ===========================================================================
+  //
+  // Straight SQL on the tenant connection — the one every tenant request uses —
+  // so this proves what the DATABASE allows, whatever the application asks for.
+
+  describe('the tenant connection and user_account', () => {
+    const inCompany = <T>(companyId: string, sql: Prisma.Sql) =>
+      harness.app.get(TenantPrismaService).runInCompany(companyId, (tx) => tx.$queryRaw<T>(sql));
+
+    it.each([
+      'password_hash',
+      'mfa_secret',
+      'mfa_enrolled_at',
+      'failed_login_count',
+      'locked_until',
+      'last_login_at',
+    ])('cannot read user_account.%s, even of its own members', async (column) => {
+      await expect(
+        inCompany(world.companyA.id, Prisma.sql`SELECT ${Prisma.raw(column)} FROM user_account`),
+      ).rejects.toThrow(/permission denied/i);
+    });
+
+    it('cannot read every column at once', async () => {
+      await expect(
+        inCompany(world.companyA.id, Prisma.sql`SELECT * FROM user_account`),
+      ).rejects.toThrow(/permission denied/i);
+    });
+
+    it('cannot smuggle a credential out through a filter or an ordering', async () => {
+      await expect(
+        inCompany(
+          world.companyA.id,
+          Prisma.sql`SELECT id FROM user_account WHERE password_hash LIKE '$argon2%'`,
+        ),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(
+        inCompany(world.companyA.id, Prisma.sql`SELECT id FROM user_account ORDER BY mfa_secret`),
+      ).rejects.toThrow(/permission denied/i);
+    });
+
+    it('reads the display columns of its own members and nobody else', async () => {
+      const rows = await inCompany<Array<{ id: string; email: string }>>(
+        world.companyA.id,
+        Prisma.sql`SELECT id, email, full_name, phone, locale, status, email_verified_at FROM user_account`,
+      );
+      const ids = rows.map((r) => r.id);
+      expect(ids).toEqual(expect.arrayContaining([world.userA.id, world.userAB.id]));
+      // Company B's only-member is invisible: the column grant did not widen RLS.
+      expect(ids).not.toContain(world.userB.id);
+    });
+
+    it('cannot write an account: not a password, not a status, not a new row', async () => {
+      const db = harness.app.get(TenantPrismaService);
+      await expect(
+        db.runInCompany(world.companyA.id, (tx) =>
+          tx.$executeRaw`UPDATE user_account SET password_hash = 'x' WHERE id = ${world.userA.id}::uuid`,
+        ),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(
+        db.runInCompany(world.companyA.id, (tx) =>
+          tx.$executeRaw`UPDATE user_account SET status = 'DISABLED' WHERE id = ${world.userA.id}::uuid`,
+        ),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(
+        db.runInCompany(world.companyA.id, (tx) =>
+          tx.$executeRaw`DELETE FROM user_account WHERE id = ${world.userA.id}::uuid`,
+        ),
+      ).rejects.toThrow(/permission denied/i);
+    });
+
+    it('cannot read a customer identity’s credential, or write one', async () => {
+      await expect(
+        inCompany(world.companyA.id, Prisma.sql`SELECT password_hash FROM customer_identity`),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(
+        inCompany(world.companyA.id, Prisma.sql`SELECT * FROM customer_identity`),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(
+        harness.app
+          .get(TenantPrismaService)
+          .runInCompany(world.companyA.id, (tx) =>
+            tx.$executeRaw`UPDATE customer_identity SET status = 'DISABLED'`,
+          ),
+      ).rejects.toThrow(/permission denied/i);
+    });
+
+    // That the member and employee screens still work on these grants is
+    // proved by members.e2e-spec and employees.e2e-spec, which run on them.
   });
 });

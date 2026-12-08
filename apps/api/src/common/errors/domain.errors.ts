@@ -102,6 +102,32 @@ export class SessionRevokedError extends DomainError {
   }
 }
 
+/**
+ * Whether the session has been revoked could not be established: Redis did not
+ * answer and neither did the database. Refused rather than assumed live. A 503
+ * (not a 401) so the client retries instead of signing the user out.
+ */
+export class SessionUnverifiableError extends DomainError {
+  readonly code = 'SERVICE_UNAVAILABLE' as const;
+  readonly status = 503;
+  constructor() {
+    super('The service is temporarily unavailable. Try again shortly.');
+  }
+}
+
+/**
+ * Too many failed sign-in attempts from this caller. Keyed on the caller's
+ * address and the email they typed, never on whether an account exists, so it
+ * reveals nothing; `retryAfterSeconds` tells an honest client when to try.
+ */
+export class TooManyAttemptsError extends DomainError {
+  readonly code = 'TOO_MANY_ATTEMPTS' as const;
+  readonly status = 429;
+  constructor(retryAfterSeconds: number) {
+    super('Too many attempts. Wait a little and try again.', { retryAfterSeconds });
+  }
+}
+
 export class RefreshTokenReusedError extends DomainError {
   readonly code = 'REFRESH_TOKEN_REUSED' as const;
   readonly status = 401;
@@ -534,6 +560,20 @@ export class JobTenantMismatchError extends DomainError {
 // ---------------------------------------------------------------------------
 // Customer portal
 // ---------------------------------------------------------------------------
+
+/**
+ * The code was right, but this record's email was typed by an anonymous booker
+ * and has never been proved. Raised only AFTER a correct code, so it tells the
+ * holder of the mailbox nothing they could not already see in it; they must
+ * also give the phone number the booking was made with.
+ */
+export class OwnershipConfirmationRequiredError extends DomainError {
+  readonly code = 'OWNERSHIP_CONFIRMATION_REQUIRED' as const;
+  readonly status = 403;
+  constructor() {
+    super('Enter the phone number you booked with to finish signing in.');
+  }
+}
 
 export class SignInCodeInvalidError extends DomainError {
   readonly code = 'SIGN_IN_CODE_INVALID' as const;

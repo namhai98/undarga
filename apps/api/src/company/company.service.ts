@@ -1,6 +1,11 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { AuditService } from '../audit/audit.service';
-import { ConflictError, ResourceNotFoundError, ValidationFailedError } from '../common/errors';
+import {
+  ConflictError,
+  PermissionDeniedError,
+  ResourceNotFoundError,
+  ValidationFailedError,
+} from '../common/errors';
 import { TenantPrismaService, type TenantTx } from '../database/tenant-prisma.service';
 import { RequestContextService } from '../tenancy/context/request-context.service';
 import { TenantDirectoryService } from '../tenancy/directory/tenant-directory.service';
@@ -119,6 +124,15 @@ export class CompanyService {
    */
   async deactivate(input: DeactivateCompanyDto) {
     const companyId = this.companyId;
+
+    // Cancelling is one-way from inside the company: only a platform operator
+    // can bring it back. `company:write` covers editing the profile, and the
+    // ADMIN role holds it, so the owner is checked here. A platform operator
+    // inside the tenant has no membership and passes.
+    const membership = this.context.requireTenant('deactivate company').membership;
+    if (membership && !membership.isOwner) {
+      throw new PermissionDeniedError(['company:owner']);
+    }
 
     const { before, after } = await this.db.run(async (tx) => {
       const before = await tx.company.findFirst({ where: { id: companyId, deletedAt: null } });

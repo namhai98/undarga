@@ -3,6 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { AppConfig } from '../config';
 import { SendGridEmailProvider } from '../notifications/providers/sendgrid.provider';
 
+export interface InvitationEmail {
+  to: string;
+  companyName: string;
+  /** The accept URL built from WEB_APP_URL (or, in development, the bare token). */
+  link: string;
+  expiresAt: Date;
+}
+
 export interface AccountLinkEmail {
   to: string;
   /** Verification and reset differ only in the copy and the path. */
@@ -112,6 +120,38 @@ export class MailerService {
   }
 
   /**
+   * An invitation to join a company. Returns whether a mail provider ACCEPTED
+   * it, because the caller tells the administrator: unlike the enumeration-
+   * resistant flows above, there is nothing to hide from the person who just
+   * typed the address. Outside production, with no provider, the link is
+   * logged for the developer and this is `false`.
+   */
+  async sendInvitation(email: InvitationEmail): Promise<boolean> {
+    const body =
+      `You have been invited to join ${email.companyName} on Undarga.\n\n` +
+      `Accept the invitation with this link:\n\n${email.link}\n\n` +
+      `It expires at ${email.expiresAt.toISOString()} and can be used once. ` +
+      'If you were not expecting this, ignore this email.';
+    if (this.sendgrid) {
+      return this.viaSendGrid(
+        'invitation',
+        email.to,
+        `You are invited to join ${email.companyName}`,
+        body,
+      );
+    }
+    if (this.config.app.isProduction) {
+      this.logger.error(
+        `Cannot send an invitation to ${redactEmail(email.to)}: no mail transport is configured.`,
+      );
+      return false;
+    }
+    // Development only. See the class comment for why this is conditional.
+    this.logger.warn(`[dev] invitation for ${email.to}\n      ${email.link}`);
+    return false;
+  }
+
+  /**
    * The customer portal's sign-in code. Same delivery rules as account links:
    * no transport yet, so development logs it and production says it could not.
    */
@@ -149,7 +189,12 @@ export class MailerService {
    * error here would tell a caller whether the address exists. The failure is
    * logged with the address redacted and never the body (it holds the token).
    */
-  private async viaSendGrid(kind: string, to: string, subject: string, body: string) {
+  private async viaSendGrid(
+    kind: string,
+    to: string,
+    subject: string,
+    body: string,
+  ): Promise<boolean> {
     const result = await this.sendgrid!.send({
       channel: 'EMAIL',
       to,
@@ -161,7 +206,9 @@ export class MailerService {
       this.logger.error(
         `Could not send ${kind} to ${redactEmail(to)}: ${result.status.toLowerCase()} — ${result.failureReason ?? 'no reason given'}`,
       );
+      return false;
     }
+    return true;
   }
 }
 

@@ -162,10 +162,14 @@ export class FilesService {
       try {
         replaced = await this.files.transaction(async (tx, scopedCompanyId) => {
           const previous = await this.attach(tx, scopedCompanyId, definition, targetId, fileId);
-          await tx.file.updateMany({
-            where: { id: fileId, companyId: scopedCompanyId },
+          // `deletedAt: null`: an upload slower than the orphan grace period has
+          // had its row swept. Attaching it would point the slot at a deleted
+          // file; fail instead, and the catch below undoes the swap.
+          const { count } = await tx.file.updateMany({
+            where: { id: fileId, companyId: scopedCompanyId, deletedAt: null },
             data: { status: 'READY' },
           });
+          if (count === 0) throw new ConflictError('The upload took too long. Please try again.');
           return previous ? this.releaseIfUnused(tx, scopedCompanyId, previous) : null;
         });
       } catch (error) {

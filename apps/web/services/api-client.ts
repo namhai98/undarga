@@ -324,7 +324,18 @@ class ApiClient {
       }
 
       const tokens = (payload as ApiEnvelope<AuthTokens>).data;
-      tokenStore.set(tokens, 'refreshed');
+      // Another tab may have signed in to a different company since this one
+      // loaded; the cookie is shared, so the refresh comes back as THAT
+      // session. Everything cached here belongs to the old one — say so, and
+      // the cache bridge drops it, instead of showing one company's data under
+      // another's session.
+      const previous = tokenStore.get();
+      tokenStore.set(
+        tokens,
+        previous && previous.activeCompanyId !== tokens.activeCompanyId
+          ? 'company-switched'
+          : 'refreshed',
+      );
       return tokens;
     } catch {
       // A network failure during refresh is not proof the session is invalid,

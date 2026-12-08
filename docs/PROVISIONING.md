@@ -260,3 +260,13 @@ Interactive equivalents are in Swagger at `/api/docs` under the **platform** tag
 - **Any operator console UI.** Platform login has no second factor — see the
   note in `AuthService.loginPlatform` — so provisioning is deliberately
   API-only for now.
+
+## The owner's first sign-in (December 2026)
+
+Provisioning a company for an e-mail address hands it over directly only when
+that address already belongs to an ACTIVE account that has verified its e-mail.
+Otherwise the owner membership is created with an invitation (stored as a hash,
+expiring after `INVITATION_TTL_DAYS`), and the response carries
+`owner.invitation` with the one-time link: whoever controls the mailbox accepts
+it. This closes the case where someone registered the address first, without
+verifying it, and would have been given the company.

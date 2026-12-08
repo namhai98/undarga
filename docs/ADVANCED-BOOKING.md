@@ -149,3 +149,15 @@ remain out of scope by design (see docs/DATABASE.md).
 - E2E: `test/advanced-booking.e2e-spec.ts` (rules, deadlines, series,
   time off, resources, cap, races, tenant isolation).
 - Web: `advanced-booking.test.tsx`, `time-off.test.tsx`.
+
+## Retried bookings and "anyone" (December 2026)
+
+- **Idempotency.** `POST …/appointments` and the public
+  `POST …/bookings` accept an `idempotencyKey` (a UUID chosen once per booking
+  attempt). A request repeating a key is answered with the appointment the
+  first one created — including when two copies race. The web booking forms
+  send one, so a lost response or a second tap cannot book twice.
+- **Price with "anyone".** When the booker does not choose a person, the
+  service's (or branch's) price applies — the one they were shown — whoever is
+  assigned. A person's own price applies when that person was chosen.
+- **One-off hours** keep the breaks of that weekday's usual pattern.

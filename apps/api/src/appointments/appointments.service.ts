@@ -52,6 +52,7 @@ import {
 import { employeeLockKey, lockKeys, resourceLockKey } from './booking-locks';
 import { planOccurrences } from './recurrence';
 import { EntitlementsService } from '../subscriptions/entitlements.service';
+import { derivePaymentStatus } from '../payments/payments.service';
 
 interface AppointmentRow {
   id: string;
@@ -73,8 +74,12 @@ export class AppointmentRepository extends TenantScopedRepository<AppointmentRow
 }
 
 const MINUTE_MS = 60_000;
-/** How far either side of a window to scan for bookings whose buffers reach in. */
-const CONFLICT_SCAN_MARGIN_MS = 6 * 60 * MINUTE_MS;
+/**
+ * How far either side of a window to scan for bookings whose buffers reach in.
+ * At least the longest buffer a service may have (480 minutes, catalog.dto):
+ * a shorter margin leaves the clash to the exclusion constraint alone.
+ */
+const CONFLICT_SCAN_MARGIN_MS = 8 * 60 * MINUTE_MS;
 
 /**
  * The Appointment Engine: create, read, move, cancel and progress bookings.
@@ -220,6 +225,39 @@ export class AppointmentsService {
     input: Omit<CreateAppointmentDto, 'source'> & { source?: CreateAppointmentDto['source'] },
     options: { publicOnly?: boolean } = {},
   ): Promise<BookedAppointment> {
+    const key = input.idempotencyKey;
+    if (!key) return this.bookOnce(input, options);
+
+    // A repeat of a request already answered: the same booking, not another.
+    // Before the availability check — the slot it took is, of course, taken.
+    const replay = await this.bookedByKey(key);
+    if (replay) return replay;
+    try {
+      return await this.bookOnce(input, options);
+    } catch (error) {
+      // Two copies of one request at once. The other won, and this one failed
+      // on whatever the winner changed first — the key, the slot, the day's
+      // availability. Its answer is the winner's booking.
+      const won = await this.awaitBookedByKey(key);
+      if (won) return won;
+      throw error;
+    }
+  }
+
+  /** The winner may still be committing when the loser fails; give it a moment. */
+  async awaitBookedByKey(idempotencyKey: string): Promise<BookedAppointment | null> {
+    for (const waitMs of [0, 150, 400]) {
+      if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      const booked = await this.bookedByKey(idempotencyKey);
+      if (booked) return booked;
+    }
+    return null;
+  }
+
+  private async bookOnce(
+    input: Omit<CreateAppointmentDto, 'source'> & { source?: CreateAppointmentDto['source'] },
+    options: { publicOnly?: boolean } = {},
+  ): Promise<BookedAppointment> {
     const startsAt = new Date(input.startsAt);
 
     // Every id is resolved against the tenant first, so a foreign id is a 404
@@ -231,11 +269,7 @@ export class AppointmentsService {
     this.checkTiming(booking, startsAt);
     const slot = await this.offeredSlot(booking, startsAt, undefined, options.publicOnly ?? false);
 
-    const {
-      appointment: created,
-      assignment,
-      promotion,
-    } = await this.writeGuarded(async (tx, companyId) => {
+    const written = await this.writeGuarded(async (tx, companyId) => {
       const assignment = await this.assign(tx, companyId, booking, slot);
       await this.lockAndCheck(tx, companyId, assignment, slot, undefined, capOf(booking));
       // The plan's monthly appointment allowance. A reschedule does not count.
@@ -258,6 +292,7 @@ export class AppointmentsService {
         internalNote: input.internalNote ?? null,
         rescheduledFromId: null,
         historyReason: input.source === 'ONLINE' ? 'Booked online' : 'Created',
+        idempotencyKey: input.idempotencyKey ?? null,
       });
 
       // The code is evaluated against the booking as it now stands — the real
@@ -283,6 +318,7 @@ export class AppointmentsService {
 
       return { appointment, assignment, promotion };
     });
+    const { appointment: created, assignment, promotion } = written;
 
     await this.audit.record({
       action: 'appointment.created',
@@ -334,6 +370,60 @@ export class AppointmentsService {
       currencyCode: created.currencyCode,
       promotion: promotion ? { name: promotion.promotionName, code: promotion.code } : null,
     };
+  }
+
+  /** The booking an idempotency key already made, as `book` first reported it. */
+  async bookedByKey(idempotencyKey: string): Promise<BookedAppointment | null> {
+    return this.appointments.transaction(async (tx, companyId) => {
+      const row = await tx.appointment.findFirst({
+        where: { companyId, idempotencyKey },
+        include: {
+          branch: { select: { id: true, name: true, timezoneName: true } },
+          items: {
+            orderBy: { sequence: 'asc' },
+            take: 1,
+            include: {
+              service: { select: { id: true, name: true } },
+              employee: { select: { id: true, displayName: true } },
+            },
+          },
+        },
+      });
+      const item = row?.items[0];
+      if (!row || !item) return null;
+
+      const tz = row.bookedTimezoneName;
+      const applied = snapshotPromotions(item.snapshot)[0] as
+        | { name?: unknown; code?: unknown }
+        | undefined;
+      return {
+        id: row.id,
+        appointmentNumber: row.appointmentNumber,
+        status: row.status,
+        startsAt: toIsoWithOffset(row.startsAt, tz),
+        endsAt: toIsoWithOffset(row.endsAt, tz),
+        timezone: tz,
+        branch: { id: row.branch.id, name: row.branch.name },
+        service: {
+          id: item.service.id,
+          name: snapshotName(item.snapshot) ?? item.service.name,
+          durationMin: item.durationMin,
+        },
+        employee: item.employee
+          ? { id: item.employee.id, name: item.employee.displayName }
+          : null,
+        subtotalMinor: row.subtotalMinor.toString(),
+        discountMinor: row.discountMinor.toString(),
+        totalMinor: row.totalMinor.toString(),
+        currencyCode: row.currencyCode,
+        promotion: applied
+          ? {
+              name: typeof applied.name === 'string' ? applied.name : '',
+              code: typeof applied.code === 'string' ? applied.code : null,
+            }
+          : null,
+      };
+    });
   }
 
   // ===========================================================================
@@ -474,6 +564,11 @@ export class AppointmentsService {
         { appointmentId: replacement.id, itemId: replacement.itemId },
       );
 
+      // So does the money. What the customer paid was for this booking, not
+      // for the row that happened to hold it: left behind, the new appointment
+      // would show the whole price outstanding and take it a second time.
+      await this.transferPayments(tx, companyId, current.id, replacement.id);
+
       // One message about the move, for the NEW booking — not a cancellation
       // for the old one, which is an implementation detail of rescheduling.
       await this.events.emitWithin(tx, companyId, NOTIFICATION_EVENTS.APPOINTMENT_RESCHEDULED, {
@@ -508,6 +603,58 @@ export class AppointmentsService {
 
     if (customer) return { id: replacement.id, appointmentNumber: replacement.appointmentNumber };
     return this.findById(replacement.id);
+  }
+
+  /**
+   * Move an appointment's money to the appointment that replaces it.
+   *
+   * Payments, their refunds, and online transactions — including one still
+   * waiting on the customer, so a QR paid after the move lands on the booking
+   * that exists. Both appointments' cached totals are then recomputed from the
+   * payments, the same way the payments module does it.
+   *
+   * Gift-card and ledger rows stay where they are: both are append-only
+   * history, and the payment they belong to carries the link forward.
+   */
+  private async transferPayments(
+    tx: TenantTx,
+    companyId: string,
+    fromAppointmentId: string,
+    toAppointmentId: string,
+  ): Promise<void> {
+    const from = { companyId, appointmentId: fromAppointmentId };
+    const to = { appointmentId: toAppointmentId };
+    const moved = await tx.payment.updateMany({ where: from, data: to });
+    await tx.refund.updateMany({ where: from, data: to });
+    await tx.paymentTransaction.updateMany({ where: from, data: to });
+    if (moved.count === 0) return;
+
+    const [target, totals] = await Promise.all([
+      tx.appointment.findFirst({
+        where: { id: toAppointmentId, companyId },
+        select: { totalMinor: true },
+      }),
+      tx.payment.aggregate({
+        where: { companyId, appointmentId: toAppointmentId, status: 'SUCCEEDED' },
+        _sum: { amountMinor: true, refundedMinor: true },
+      }),
+    ]);
+    if (!target) return;
+    const paidMinor = totals._sum.amountMinor ?? 0n;
+    const refundedMinor = totals._sum.refundedMinor ?? 0n;
+
+    await tx.appointment.updateMany({
+      where: { id: toAppointmentId, companyId },
+      data: {
+        paidMinor,
+        refundedMinor,
+        paymentStatus: derivePaymentStatus(target.totalMinor, paidMinor, refundedMinor),
+      },
+    });
+    await tx.appointment.updateMany({
+      where: { id: fromAppointmentId, companyId },
+      data: { paidMinor: 0n, refundedMinor: 0n, paymentStatus: 'UNPAID' },
+    });
   }
 
   // ===========================================================================
@@ -1010,7 +1157,13 @@ export class AppointmentsService {
     return {
       employeeId,
       employeeName: employee?.displayName ?? null,
-      employeePriceMinor: employeeService?.priceOverrideMinor ?? null,
+      // A person's own price applies when the booker CHOSE that person — it is
+      // the price they were shown. With "anyone", they were quoted the
+      // service's price and the system picked; whoever it picked, that quote
+      // is what they pay.
+      employeePriceMinor: booking.employeeId
+        ? (employeeService?.priceOverrideMinor ?? null)
+        : null,
       resources: resourceIds.map((id) => ({
         id,
         name: resources.find((r) => r.id === id)?.name ?? null,
@@ -1163,6 +1316,7 @@ export class AppointmentsService {
       historyReason: string;
       seriesId?: string | null;
       seriesIndex?: number | null;
+      idempotencyKey?: string | null;
       priceMinor?: bigint;
       /**
        * A discount already granted, carried over by a reschedule along with its
@@ -1215,6 +1369,7 @@ export class AppointmentsService {
         rescheduledFromId: args.rescheduledFromId,
         seriesId: args.seriesId ?? null,
         seriesIndex: args.seriesIndex ?? null,
+        idempotencyKey: args.idempotencyKey ?? null,
       },
     });
 

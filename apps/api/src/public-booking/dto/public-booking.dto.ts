@@ -51,6 +51,8 @@ export const createPublicBookingSchema = z
     note: z.string().trim().max(1000).optional(),
     /** Re-validated and consumed inside the booking transaction. */
     promotionCode: promotionCode.optional(),
+    /** Makes a retried request the same booking, not a second one. */
+    idempotencyKey: uuid.optional(),
   })
   .strict();
 export type CreatePublicBookingDto = z.infer<typeof createPublicBookingSchema>;

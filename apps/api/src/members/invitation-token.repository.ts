@@ -48,7 +48,10 @@ export class InvitationTokenRepository {
         acceptedAt: true,
         revokedAt: true,
         companyUserId: true,
-        roles: { select: { role: { select: { id: true, key: true, name: true } } } },
+        invitedByCompanyUserId: true,
+        roles: {
+          select: { role: { select: { id: true, key: true, name: true, deletedAt: true } } },
+        },
         company: {
           select: {
             id: true,

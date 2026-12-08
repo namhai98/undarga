@@ -17,6 +17,7 @@ import { TenantDirectoryService } from '../tenancy/directory/tenant-directory.se
 import { EntitlementsService } from './entitlements.service';
 import { FEATURE_DEFINITIONS, FEATURE_KEYS, LIMIT_KEYS } from './plan-catalog';
 import {
+  GRACE_DAYS,
   INVOICE_DUE_DAYS,
   addDays,
   addInterval,
@@ -237,17 +238,36 @@ export class SubscriptionsService {
       await this.assertUsageFits(tx, companyId, plan);
 
       const periodEnd = addInterval(now, plan.interval);
+
+      // A company that already let an invoice go unpaid does not get a fresh
+      // period on credit: picking a plan (even the same one) would otherwise
+      // void the debt and buy another unpaid cycle, indefinitely. It gets the
+      // new plan's invoice, due now, and its standing is unchanged until that
+      // invoice is paid — `settleInvoicePayment` is what makes it ACTIVE.
+      const overdue = current ? await oldestOverdueInvoice(tx, companyId, current.id, now) : null;
+      const payFirst = overdue !== null && plan.priceMinor > 0n;
+      const stillInGrace =
+        payFirst && current !== null && effectiveStatus(current, now) !== 'EXPIRED';
+
+      const standing = !payFirst
+        ? { status: 'ACTIVE' as const, graceEndsAt: null, expiredAt: null }
+        : stillInGrace
+          ? {
+              status: 'PAST_DUE' as const,
+              graceEndsAt: current.graceEndsAt ?? addDays(overdue.dueAt ?? now, GRACE_DAYS),
+              expiredAt: null,
+            }
+          : { status: 'EXPIRED' as const, graceEndsAt: null, expiredAt: current!.expiredAt ?? now };
+
       const data = {
         planId: plan.id,
-        status: 'ACTIVE' as const,
+        ...standing,
         trialEndsAt: null,
         currentPeriodStart: now,
         currentPeriodEnd: periodEnd,
-        graceEndsAt: null,
         cancelAtPeriodEnd: false,
         canceledAt: null,
         cancelReason: null,
-        expiredAt: null,
       };
 
       const subscription = current
@@ -263,7 +283,15 @@ export class SubscriptionsService {
 
       const invoice =
         plan.priceMinor > 0n
-          ? await issueInvoice(tx, companyId, subscription.id, plan, now, periodEnd)
+          ? await issueInvoice(
+              tx,
+              companyId,
+              subscription.id,
+              plan,
+              now,
+              periodEnd,
+              payFirst ? now : undefined,
+            )
           : null;
 
       return { companyId, from: current?.planId ?? null, invoiceId: invoice?.id ?? null };
@@ -295,6 +323,13 @@ export class SubscriptionsService {
         // A cancelled trial ends when the trial would have.
         ...(status === 'TRIAL' && current.trialEndsAt
           ? { currentPeriodEnd: current.trialEndsAt }
+          : {}),
+        // Cancelling while past due must not outlast the grace period: the
+        // period it would otherwise run to is the one that was never paid for.
+        ...(status === 'PAST_DUE' &&
+        current.graceEndsAt &&
+        current.graceEndsAt < current.currentPeriodEnd
+          ? { currentPeriodEnd: current.graceEndsAt }
           : {}),
       });
       return companyId;
@@ -330,8 +365,17 @@ export class SubscriptionsService {
         });
         await this.assertUsageFits(tx, companyId, plan);
         const periodEnd = addInterval(now, plan.interval);
+
+        // Expired for non-payment: the renewal is invoiced, due now, and the
+        // subscription stays EXPIRED until that invoice is paid. The invoices
+        // that went unpaid cover periods already over; they are voided, since
+        // left OPEN the sweep would read them as overdue and expire the
+        // company again the hour after it paid.
+        const overdue = await oldestOverdueInvoice(tx, companyId, current.id, now);
+        const payFirst = overdue !== null && plan.priceMinor > 0n;
+
         await updateSubscription(tx, companyId, current.id, {
-          status: 'ACTIVE',
+          status: payFirst ? 'EXPIRED' : 'ACTIVE',
           trialEndsAt: null,
           currentPeriodStart: now,
           currentPeriodEnd: periodEnd,
@@ -339,11 +383,26 @@ export class SubscriptionsService {
           cancelAtPeriodEnd: false,
           canceledAt: null,
           cancelReason: null,
-          expiredAt: null,
+          expiredAt: payFirst ? (current.expiredAt ?? now) : null,
         });
-        if (plan.priceMinor > 0n)
-          await issueInvoice(tx, companyId, current.id, plan, now, periodEnd);
-        return { companyId, renewed: true };
+        if (overdue) {
+          await tx.subscriptionInvoice.updateMany({
+            where: { companyId, subscriptionId: current.id, status: 'OPEN', dueAt: { lte: now } },
+            data: { status: 'VOID' },
+          });
+        }
+        if (plan.priceMinor > 0n) {
+          await issueInvoice(
+            tx,
+            companyId,
+            current.id,
+            plan,
+            now,
+            periodEnd,
+            payFirst ? now : undefined,
+          );
+        }
+        return { companyId, renewed: !payFirst };
       }
 
       throw new ConflictError('Only a cancelled or expired subscription can be reactivated.', {
@@ -479,6 +538,8 @@ export async function issueInvoice(
   plan: { id: string; name: string; priceMinor: bigint; currencyCode: string },
   periodStart: Date,
   periodEnd: Date,
+  /** Defaults to INVOICE_DUE_DAYS from now. Passed as "now" when payment comes first. */
+  dueAt?: Date,
 ) {
   const now = new Date();
   const prefix = `INV-${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, '0')}-`;
@@ -500,7 +561,7 @@ export async function issueInvoice(
       periodStart,
       periodEnd,
       issuedAt: now,
-      dueAt: addDays(now, INVOICE_DUE_DAYS),
+      dueAt: dueAt ?? addDays(now, INVOICE_DUE_DAYS),
     },
   });
   // The renewal notice to the owner, committed with the invoice itself.
@@ -509,6 +570,24 @@ export async function issueInvoice(
     dedupeBase: `subscription.invoice_issued:${invoice.id}`,
   });
   return invoice;
+}
+
+/**
+ * The oldest invoice this subscription has left unpaid past its due date, if
+ * any. Its existence is what "owes money" means: plan changes and renewals
+ * consult it before extending any more credit.
+ */
+export async function oldestOverdueInvoice(
+  tx: TenantTx,
+  companyId: string,
+  subscriptionId: string,
+  now: Date,
+) {
+  return tx.subscriptionInvoice.findFirst({
+    where: { companyId, subscriptionId, status: 'OPEN', dueAt: { lte: now } },
+    orderBy: { dueAt: 'asc' },
+    select: { id: true, dueAt: true },
+  });
 }
 
 function toPlan(plan: PlanRow, currentPlanId: string | null) {

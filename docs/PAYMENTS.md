@@ -320,3 +320,24 @@ All secrets come from the environment (`.env.example`), validated at boot:
 - **Merchant of record.** Every company's payments go to the platform's single
   merchant account. Per-company merchant accounts (marketplace payouts) are a
   later decision.
+
+## Refunds: retries, timeouts and reschedules (December 2026)
+
+- **Idempotency.** `POST …/payments/:id/refund` and the online refund endpoint
+  accept an `idempotencyKey`. A request repeating a key for the same payment is
+  answered from the refund the first one created; it is never sent to the
+  provider twice. Refunds still in flight count against what can be refunded.
+- **A provider that does not answer is not a decline.** A timeout, dropped
+  connection or 5xx leaves the refund `PENDING` (audit action
+  `payment.refund_unconfirmed`) and the caller gets a 502. The next refund
+  attempt on that payment, or `reconcilePendingRefunds`, reads the payment back
+  from the provider: refunded there → the refund is booked; still paid after 15
+  minutes → the refund is marked failed and the amount released. Subscription
+  refunds follow the same rule (`subscription.refund_unconfirmed`).
+- **One currency.** A payment in a currency other than the company's is refused.
+- **Dates.** Payment list filters and the revenue reports use the company's
+  calendar day, and a refund is counted on the day it was given back.
+- **Rescheduling.** Payments, refunds and online transactions follow an
+  appointment to the one that replaces it; the cancelled original keeps none
+  and both cached totals are recomputed. Gift-card and ledger rows are
+  append-only and stay where they were written.

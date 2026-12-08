@@ -8,6 +8,7 @@ import {
   type TenantResolutionInput,
   type TenantResolver,
 } from './tenant-resolver.types';
+import { loggablePath } from '../../common/interceptors/request-logging.interceptor';
 
 export interface ResolvedTenantCandidate {
   readonly companyId: string;
@@ -123,7 +124,7 @@ export class TenantResolverChain {
     // "unresolved" rather than "not found" so that a bad slug in the URL cannot
     // be used to probe which slugs exist.
     this.logger.debug(
-      `No candidate resolved to a company for ${input.method} ${input.path} ` +
+      `No candidate resolved to a company for ${input.method} ${loggablePath(input.path)} ` +
         `(tried: ${normalised.map((n) => n.name).join(', ')})`,
     );
     return null;

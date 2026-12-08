@@ -43,7 +43,7 @@ const formSchema = z.object({
   status: z.enum(['DRAFT', 'ACTIVE', 'INACTIVE', 'ARCHIVED']),
   isOnlineBookable: z.string().optional(),
   durationMin: z.coerce
-    .number({ invalid_type_error: 'Enter a whole number of minutes.' })
+    .number({ error: 'Enter a whole number of minutes.' })
     .int('Enter a whole number of minutes.')
     .min(1, 'A service must last at least a minute.')
     .max(1440, 'A single service cannot run longer than a day.'),

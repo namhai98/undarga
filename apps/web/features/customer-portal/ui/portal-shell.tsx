@@ -113,6 +113,9 @@ export function SignIn({ slug }: { slug: string }) {
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const [step, setStep] = useState<'email' | 'code'>('email');
+  // Asked only when the API says this record's email was never proved.
+  const [needsPhone, setNeedsPhone] = useState(false);
+  const [phone, setPhone] = useState('');
   const [error, setError] = useState<string | null>(null);
   const request = useRequestCode(slug);
   const verify = useVerifyCode(slug);
@@ -140,11 +143,24 @@ export function SignIn({ slug }: { slug: string }) {
   const checkCode = async () => {
     setError(null);
     try {
-      await verify.mutateAsync({ email: email.trim().toLowerCase(), code: code.trim() });
+      await verify.mutateAsync({
+        email: email.trim().toLowerCase(),
+        code: code.trim(),
+        ...(needsPhone ? { phone: phone.trim() } : {}),
+      });
     } catch (caught) {
+      if (caught instanceof ApiError && caught.code === 'OWNERSHIP_CONFIRMATION_REQUIRED') {
+        // The code was right; the same code goes back with the phone number.
+        setNeedsPhone(true);
+        return;
+      }
       setError(
         caught instanceof ApiError && caught.code === 'SIGN_IN_CODE_INVALID'
-          ? t('That code is not valid or has expired. Check it, or send a new one.')
+          ? needsPhone
+            ? t('The code or the phone number is not right. Check them, or send a new code.')
+            : t('That code is not valid or has expired. Check it, or send a new one.')
+          : caught instanceof ApiError && caught.status === 429
+            ? t('Too many attempts. Wait a minute and try again.')
           : caught instanceof ApiError && caught.status === 400
             ? t('Enter the 6-digit code from the email.')
             : t('Could not sign you in. Please try again.'),
@@ -225,7 +241,28 @@ export function SignIn({ slug }: { slug: string }) {
               className="font-mono tracking-widest"
             />
           </div>
-          <Button type="submit" disabled={verify.isPending || code.length !== 6}>
+          {needsPhone ? (
+            <div className="grid gap-1.5">
+              <Label htmlFor="portal-phone">{t('Phone number you booked with')}</Label>
+              <Input
+                id="portal-phone"
+                type="tel"
+                inputMode="tel"
+                autoComplete="tel"
+                autoFocus
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                aria-describedby="portal-phone-help"
+              />
+              <p id="portal-phone-help" className="text-muted-foreground text-xs">
+                {t('This is the first sign-in for this email, so we check the booking is yours.')}
+              </p>
+            </div>
+          ) : null}
+          <Button
+            type="submit"
+            disabled={verify.isPending || code.length !== 6 || (needsPhone && phone.trim().length < 4)}
+          >
             {verify.isPending ? <Loader2 className="animate-spin" aria-hidden /> : null}
             {t('Sign in')}
           </Button>
@@ -245,6 +282,8 @@ export function SignIn({ slug }: { slug: string }) {
               size="sm"
               onClick={() => {
                 setStep('email');
+                setNeedsPhone(false);
+                setPhone('');
                 setCode('');
                 setError(null);
               }}

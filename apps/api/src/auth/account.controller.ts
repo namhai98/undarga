@@ -1,5 +1,5 @@
-import { Body, Controller, HttpCode, Post, Res } from '@nestjs/common';
-import type { Response } from 'express';
+import { Body, Controller, HttpCode, Post, Req, Res } from '@nestjs/common';
+import type { Request, Response } from 'express';
 import { Throttle } from '@nestjs/throttler';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { UnauthenticatedError } from '../common/errors';
@@ -152,8 +152,9 @@ export class AccountController {
   @ApiResponse({ status: 410, description: 'ACCOUNT_TOKEN_EXPIRED.' })
   async resetPassword(
     @Body(new ZodValidationPipe(resetPasswordSchema)) dto: ResetPasswordDto,
+    @Req() req: Request,
   ): Promise<void> {
-    await this.account.resetPassword(dto.token, dto.newPassword);
+    await this.account.resetPassword(dto.token, dto.newPassword, req.ip);
   }
 
   // ---------------------------------------------------------------------------

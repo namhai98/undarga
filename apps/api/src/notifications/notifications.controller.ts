@@ -58,6 +58,7 @@ export class NotificationsController {
 
   @Post('run')
   @RequirePermission(COMPANY_PERMISSIONS.SETTINGS_WRITE)
+  @RequiresWrite()
   @HttpCode(200)
   @ApiOperation({
     summary: 'Process this company’s queue now',

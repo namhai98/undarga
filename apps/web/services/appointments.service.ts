@@ -126,6 +126,8 @@ export interface CreateAppointmentInput {
   internalNote?: string | null;
   /** Checked and priced by the server inside the booking; the booking fails if it no longer applies. */
   promotionCode?: string;
+  /** Makes a retried request the same booking. */
+  idempotencyKey?: string;
 }
 
 export type StatusAction = 'confirm' | 'start' | 'complete' | 'no-show';

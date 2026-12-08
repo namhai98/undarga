@@ -385,6 +385,30 @@ describe('notifications', () => {
     const due = (id: string) =>
       harness.prisma.notification.update({ where: { id }, data: { nextRetryAt: new Date(Date.now() - 1000) } });
 
+    it('does not send again what a crashed worker may already have sent', async () => {
+      const { id } = await book();
+      await runA();
+      const row = (await notificationsFor(id)).find((r) => r.channel === 'EMAIL')!;
+      expect(row.status).toBe('SENT');
+
+      // As a crash leaves it: the provider took the message, and the process
+      // died before saying so. Twenty minutes ago.
+      await harness.prisma.notification.update({
+        where: { id: row.id },
+        data: { status: 'SENDING', sentAt: null, updatedAt: new Date(Date.now() - 20 * 60_000) },
+      });
+      const before = email.delivered.length;
+      await runA();
+      await runA();
+
+      const after = (await notificationsFor(id)).find((r) => r.id === row.id)!;
+      expect(after.status).toBe('UNKNOWN');
+      expect(after.nextRetryAt).toBeNull();
+      expect(after.failureReason).toMatch(/may or may not have been sent/);
+      // Not delivered a second time.
+      expect(email.delivered.length).toBe(before);
+    });
+
     it('retries a transient failure after a backoff, then succeeds', async () => {
       const { id } = await book();
       email.failNext(1);
@@ -499,6 +523,30 @@ describe('notifications', () => {
       await runA();
       const rows = (await notificationsFor(id)).filter((n) => n.type === 'appointment.reminder');
       expect(rows).toHaveLength(4); // 2 reminders × email + SMS
+    });
+
+    it('does not send a reminder once the appointment has begun', async () => {
+      const { id, startsAt } = await book();
+      const start = new Date(startsAt).getTime();
+      await reminders.scheduleDue({ now: new Date(start - 90 * 60_000), companyId: world.companyA.id });
+      expect((await reminderEvents(id)).length).toBeGreaterThan(0);
+
+      // The queue fell behind (downtime, retries): by the time it is worked,
+      // the appointment has started.
+      await harness.prisma.appointment.update({
+        where: { id },
+        data: { startsAt: new Date(Date.now() - 60_000), endsAt: new Date(Date.now() + 3_540_000) },
+      });
+      const before = email.delivered.length;
+      await runA();
+
+      const sent = (await notificationsFor(id)).filter(
+        (n) => n.type === 'appointment.reminder' && n.status === 'SENT',
+      );
+      expect(sent).toHaveLength(0);
+      expect(
+        email.delivered.slice(before).some((m) => m.subject?.startsWith('Reminder')),
+      ).toBe(false);
     });
 
     it('does not send a “24 hours” reminder for a booking made after that moment', async () => {

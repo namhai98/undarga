@@ -123,6 +123,14 @@ export class NotificationContextService {
     if (!appointment) return null;
     // A reminder for a booking cancelled in the meantime says nothing true.
     if (NEEDS_LIVE_APPOINTMENT.has(type) && !LIVE.includes(appointment.status)) return null;
+    // Nor does a reminder that arrives after the appointment began — the
+    // queue was behind (downtime, retries). Late is worse than never here.
+    if (
+      type === NOTIFICATION_EVENTS.APPOINTMENT_REMINDER &&
+      appointment.startsAt.getTime() <= Date.now()
+    ) {
+      return null;
+    }
 
     const recipient = await this.customer(tx, companyId, appointment.customerId, base.locale);
     if (!recipient) return null;

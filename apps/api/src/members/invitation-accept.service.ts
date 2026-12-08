@@ -10,7 +10,7 @@ import {
 import { IdentityRepository } from '../auth/identity.repository';
 import { PasswordService } from '../auth/password.service';
 import { TokenHashService } from '../auth/token-hash.service';
-import { TenantPrismaService } from '../database/tenant-prisma.service';
+import { TenantPrismaService, type TenantTx } from '../database/tenant-prisma.service';
 import { MembershipService } from '../tenancy/membership/membership.service';
 import { RequestContextService } from '../tenancy/context/request-context.service';
 import { isCompanyUser } from '../tenancy/context/context.types';
@@ -278,6 +278,71 @@ export class InvitationAcceptService {
   }
 
   /**
+   * The invitation was a decision made at one moment by one person; accepting
+   * it can happen days later. In between, that person may have been removed or
+   * demoted, or a role on the invitation deleted. An invitation must not
+   * outlive the authority that issued it, or "invite an address I control,
+   * then wait" survives the inviter losing their access.
+   *
+   *   - A role on it has been deleted            -> dead.
+   *   - The inviter is no longer an active member -> dead.
+   *   - The inviter no longer holds every permission its roles grant -> dead.
+   *
+   * Provisioning's owner invitation (no inviter, membership pre-created) and
+   * one issued by a platform operator (no inviter) have nobody to re-check.
+   * All answers are the same 404 as any dead token.
+   */
+  private async assertStillGrantable(
+    tx: TenantTx,
+    invitation: {
+      id: string;
+      companyId: string;
+      companyUserId: string | null;
+      invitedByCompanyUserId: string | null;
+      roles: Array<{ role: { id: string; deletedAt: Date | null } }>;
+    },
+  ): Promise<void> {
+    const companyId = invitation.companyId;
+    const refuse = (why: string): never => {
+      this.logger.warn(`Invitation ${invitation.id} refused at acceptance: ${why}`);
+      throw new InvitationNotFoundError();
+    };
+
+    if (invitation.roles.some((r) => r.role.deletedAt)) refuse('a role on it was deleted');
+    if (invitation.companyUserId || !invitation.invitedByCompanyUserId) return;
+
+    const inviter = await tx.companyUser.findFirst({
+      where: { companyId, id: invitation.invitedByCompanyUserId },
+      select: { status: true, deletedAt: true, isOwner: true },
+    });
+    if (!inviter || inviter.deletedAt || inviter.status !== 'ACTIVE') {
+      return refuse('its issuer is no longer an active member');
+    }
+    if (inviter.isOwner) return;
+
+    const [granted, held] = await Promise.all([
+      tx.companyRolePermission.findMany({
+        where: { companyId, roleId: { in: invitation.roles.map((r) => r.role.id) } },
+        select: { permissionKey: true },
+      }),
+      tx.companyRolePermission.findMany({
+        where: {
+          companyId,
+          role: {
+            deletedAt: null,
+            assignments: { some: { companyUserId: invitation.invitedByCompanyUserId } },
+          },
+        },
+        select: { permissionKey: true },
+      }),
+    ]);
+    const has = new Set(held.map((h) => h.permissionKey));
+    if (granted.some((g) => !has.has(g.permissionKey))) {
+      refuse('its issuer no longer holds what it grants');
+    }
+  }
+
+  /**
    * Consume the invitation and create the membership, atomically.
    *
    * ---------------------------------------------------------------------------
@@ -310,11 +375,16 @@ export class InvitationAcceptService {
       id: string;
       companyId: string;
       companyUserId: string | null;
-      roles: Array<{ role: { id: string } }>;
+      invitedByCompanyUserId: string | null;
+      roles: Array<{ role: { id: string; deletedAt: Date | null } }>;
     },
     userAccountId: string,
   ) {
     return this.db.runInCompany(invitation.companyId, async (tx) => {
+      // Before anything is consumed: is this still a grant its issuer could
+      // make? Refusing here leaves the invitation unclaimed (and revocable).
+      await this.assertStillGrantable(tx, invitation);
+
       const claimed = await tx.companyInvitation.updateMany({
         where: { companyId: invitation.companyId, id: invitation.id, acceptedAt: null, revokedAt: null },
         data: { acceptedAt: new Date() },
@@ -347,18 +417,39 @@ export class InvitationAcceptService {
         return { companyUserId: invitation.companyUserId };
       }
 
-      const membership = await tx.companyUser.create({
-        data: {
-          companyId: invitation.companyId,
-          userAccountId,
-          status: 'ACTIVE',
-          joinedAt: new Date(),
-          // A LITERAL false, not a value from anywhere. Ownership is granted
-          // only by provisioning; no invitation can confer it.
-          isOwner: false,
-        },
+      // Removing a member is a soft delete, and the (company, account) pair is
+      // unique across deleted rows too. Someone invited back gets their old row
+      // revived rather than a second one — which the constraint would refuse.
+      // The roles they held before are dropped: the invitation decides.
+      const removed = await tx.companyUser.findFirst({
+        where: { companyId: invitation.companyId, userAccountId, deletedAt: { not: null } },
         select: { id: true },
       });
+
+      const membershipData = {
+        status: 'ACTIVE' as const,
+        joinedAt: new Date(),
+        // A LITERAL false, not a value from anywhere. Ownership is granted
+        // only by provisioning; no invitation can confer it.
+        isOwner: false,
+      };
+
+      let membership: { id: string };
+      if (removed) {
+        await tx.companyUserRole.deleteMany({
+          where: { companyId: invitation.companyId, companyUserId: removed.id },
+        });
+        await tx.companyUser.updateMany({
+          where: { companyId: invitation.companyId, id: removed.id },
+          data: { ...membershipData, deletedAt: null },
+        });
+        membership = removed;
+      } else {
+        membership = await tx.companyUser.create({
+          data: { companyId: invitation.companyId, userAccountId, ...membershipData },
+          select: { id: true },
+        });
+      }
 
       await tx.companyUserRole.createMany({
         data: invitation.roles.map((r) => ({

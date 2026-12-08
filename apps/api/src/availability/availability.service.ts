@@ -473,6 +473,20 @@ function buildEmployees(
       const opens = prismaTimeToMinutes(exception.startsAt);
       const closes = prismaTimeToMinutes(exception.endsAt);
       workWindows = [spanOn(date, tz, opens, closes <= opens ? DAY_MINUTES : closes)];
+      // Different hours for one day, not a day without lunch: the breaks of
+      // that weekday's usual (same-day) pattern still apply. An overnight
+      // pattern's breaks are left out — where they fall depends on its start.
+      const usual = latestEffective(
+        schedulesByEmployee.get(employeeId) ?? [],
+        (s) => s.dayOfWeek,
+        (s) => s.effectiveFrom,
+      ).get(today);
+      if (usual && !usual.crossesMidnight) {
+        workWindows = subtractAll(
+          workWindows,
+          usual.breaks.map((b) => breakSpanOn(date, tz, b, 0)),
+        );
+      }
     } else {
       workWindows = recurringWorkWindows(
         schedulesByEmployee.get(employeeId) ?? [],

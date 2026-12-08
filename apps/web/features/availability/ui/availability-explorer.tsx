@@ -222,7 +222,7 @@ export function AvailabilityExplorer() {
         <div className="border-border/60 rounded-lg border border-dashed p-8 text-center">
           <p className="text-sm font-medium">
             {day?.unavailableReason
-              ? REASON_COPY[day.unavailableReason]
+              ? t(REASON_COPY[day.unavailableReason])
               : t('No available times for this date.')}
           </p>
           <p className="text-muted-foreground mt-1 text-sm">{t('Try another date or branch.')}</p>

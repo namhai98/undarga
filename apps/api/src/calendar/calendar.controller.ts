@@ -3,6 +3,7 @@ import { ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
 import { RequirePermission } from '../authz/decorators/authz.decorators';
+import { RequiresWrite } from '../tenancy/decorators/tenant.decorators';
 import { COMPANY_PERMISSIONS } from '../authz/permissions';
 import { ZodValidationPipe } from '../common/pipes';
 import { CalendarConnectionsService } from './calendar-connections.service';
@@ -51,6 +52,7 @@ export class CalendarController {
   @Post('oauth/start')
   @HttpCode(200)
   @RequirePermission(...MANAGE)
+  @RequiresWrite()
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @ApiOperation({
     summary: 'Start connecting (or reconnecting) a calendar',
@@ -70,6 +72,7 @@ export class CalendarController {
   @Post('oauth/callback')
   @HttpCode(200)
   @RequirePermission(...MANAGE)
+  @RequiresWrite()
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @ApiOperation({ summary: 'Finish connecting: exchange the code, store the tokens encrypted' })
   @ApiResponse({
@@ -89,6 +92,7 @@ export class CalendarController {
 
   @Patch(':connectionId')
   @RequirePermission(...MANAGE)
+  @RequiresWrite()
   @ApiOperation({
     summary: 'Choose the calendar, and whether completed appointments and busy times are used',
   })
@@ -109,6 +113,7 @@ export class CalendarController {
   @Post(':connectionId/sync')
   @HttpCode(200)
   @RequirePermission(...MANAGE)
+  @RequiresWrite()
   @Throttle({ default: { limit: 6, ttl: 60_000 } })
   @ApiOperation({
     summary: 'Sync now (manual retry)',

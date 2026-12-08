@@ -50,6 +50,12 @@ export const createAppointmentSchema = z
      * (PROMOTION_NOT_APPLICABLE) rather than taken at another price.
      */
     promotionCode: promotionCode.optional(),
+    /**
+     * Makes a retry the same booking: a request repeating a key is answered
+     * with the appointment the first one created. A UUID, chosen by the client
+     * once per booking attempt.
+     */
+    idempotencyKey: z.string().uuid().optional(),
   })
   .strict();
 export type CreateAppointmentDto = z.infer<typeof createAppointmentSchema>;

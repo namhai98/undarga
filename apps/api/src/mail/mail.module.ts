@@ -1,5 +1,6 @@
 import { Global, Module } from '@nestjs/common';
 import { ConfigModule } from '../config';
+import { InvitationDeliveryService } from './invitation-delivery.service';
 import { MailerService } from './mailer.service';
 
 /**
@@ -12,7 +13,7 @@ import { MailerService } from './mailer.service';
 @Global()
 @Module({
   imports: [ConfigModule],
-  providers: [MailerService],
-  exports: [MailerService],
+  providers: [MailerService, InvitationDeliveryService],
+  exports: [MailerService, InvitationDeliveryService],
 })
 export class MailModule {}

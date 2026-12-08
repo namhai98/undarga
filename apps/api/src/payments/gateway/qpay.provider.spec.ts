@@ -1,6 +1,6 @@
 import { PaymentProviderError } from '../../common/errors';
 import { PaymentSigner } from './payment-signer';
-import { QPayProvider } from './qpay.provider';
+import { ProviderNoAnswerError, QPayProvider } from './qpay.provider';
 
 const config = {
   baseUrl: 'https://merchant-sandbox.qpay.mn',
@@ -146,6 +146,37 @@ describe('QPayProvider', () => {
     });
     expect(calls[1]!.url).toBe('https://merchant-sandbox.qpay.mn/v2/payment/refund/777');
     expect(calls[1]!.init.method).toBe('DELETE');
+  });
+
+  it('reports a refund QPay never answered as unknown, and a refused one as failed', async () => {
+    const base = {
+      providerTransactionId: 'inv-1',
+      providerPaymentId: '777',
+      paymentAmountMinor: 3_500_000n,
+      amountMinor: 3_500_000n,
+      currencyCode: 'MNT',
+      minorUnit: 2,
+      idempotencyKey: 'r1',
+      reason: 'Customer cancelled',
+    };
+
+    // 5xx: the refund may have gone through. Not a decline.
+    const unanswered = fakeFetch(new Response('', { status: 503 }));
+    await expect(
+      new QPayProvider(config, signer, unanswered.fn).refundPayment(base),
+    ).rejects.toBeInstanceOf(ProviderNoAnswerError);
+
+    // Dropped connection: the same.
+    const dropped = fakeFetch();
+    await expect(
+      new QPayProvider(config, signer, dropped.fn).refundPayment(base),
+    ).rejects.toBeInstanceOf(ProviderNoAnswerError);
+
+    // 4xx: QPay said no.
+    const refused = fakeFetch(new Response('{}', { status: 400 }));
+    expect(
+      await new QPayProvider(config, signer, refused.fn).refundPayment(base),
+    ).toMatchObject({ status: 'FAILED' });
   });
 
   it('turns an HTTP error into a generic provider error, without the body', async () => {

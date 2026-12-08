@@ -2,6 +2,8 @@ import { Controller, Get, HttpCode, HttpStatus, Res } from '@nestjs/common';
 import { ApiExcludeEndpoint, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { Public } from '../auth/decorators/public.decorator';
+import { PlatformOnly } from '../authz/decorators/authz.decorators';
+import { PLATFORM_PERMISSIONS } from '../authz/permissions';
 import { NoTenant } from '../tenancy/decorators/tenant.decorators';
 import { TenantResolverChain } from '../tenancy/resolvers/tenant-resolver.chain';
 import { tenantModelSummary } from '../database/tenant-models';
@@ -18,7 +20,6 @@ import { HealthService } from './health.service';
  */
 @ApiTags('health')
 @Controller({ path: 'health', version: '1' })
-@Public()
 @NoTenant()
 export class HealthController {
   constructor(
@@ -35,6 +36,7 @@ export class HealthController {
    * API pod — turning a recoverable dependency blip into an outage.
    */
   @Get()
+  @Public()
   @ApiOperation({ summary: 'Liveness probe — is the process running?' })
   @ApiOkResponse({ description: 'The process is alive.' })
   liveness() {
@@ -48,6 +50,7 @@ export class HealthController {
    * instance out of rotation without restarting it.
    */
   @Get('ready')
+  @Public()
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Readiness probe — are dependencies reachable?' })
   @ApiOkResponse({ description: 'All required dependencies are reachable.' })
@@ -66,9 +69,13 @@ export class HealthController {
    *
    * Useful in an incident — "is the custom-domain resolver on in prod?", "are
    * all the tenant models guarded?" — without needing shell access. Exposes no
-   * tenant data and no connection details.
+   * tenant data and no connection details — but it does describe how tenants
+   * are told apart and which models are exempt from the tenant guard, which is
+   * a map for an attacker and of no use to an orchestrator. Platform operators
+   * only; the two probes above stay public.
    */
   @Get('tenancy')
+  @PlatformOnly(PLATFORM_PERMISSIONS.COMPANY_LIST)
   @ApiExcludeEndpoint()
   tenancy() {
     return {

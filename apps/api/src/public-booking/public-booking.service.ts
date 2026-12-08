@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { AppointmentsService } from '../appointments/appointments.service';
+import { AppointmentsService, type BookedAppointment } from '../appointments/appointments.service';
 import { AvailabilityService } from '../availability/availability.service';
 import {
   OnlineBookingUnavailableError,
@@ -131,11 +131,45 @@ export class PublicBookingService {
 
   book(slug: string, input: CreatePublicBookingDto) {
     return this.inCompany(slug, async () => {
+      try {
+        return await this.bookInCompany(input);
+      } catch (error) {
+        // The other copy of this request won while this one was in flight —
+        // and this one failed on the slot check, or on the customer both were
+        // creating. Same request, same answer.
+        if (!input.idempotencyKey) throw error;
+        const won = await this.appointments.awaitBookedByKey(input.idempotencyKey);
+        if (!won || won.branch.id !== input.branchId || won.service.id !== input.serviceId) {
+          throw error;
+        }
+        const branch = await this.catalog.assertBookable(
+          input.branchId,
+          input.serviceId,
+          input.employeeId,
+        );
+        return this.confirmation(won, branch, input);
+      }
+    });
+  }
+
+  private async bookInCompany(input: CreatePublicBookingDto) {
+    {
       const branch = await this.catalog.assertBookable(
         input.branchId,
         input.serviceId,
         input.employeeId,
       );
+
+      // The same request again (a lost response, a second tap): the booking it
+      // already made, before the slot check below finds that slot taken — by
+      // this very booking. Only a booking of the same branch and service: the
+      // key answers for the request that made it, nothing else.
+      if (input.idempotencyKey) {
+        const replay = await this.appointments.bookedByKey(input.idempotencyKey);
+        if (replay && replay.branch.id === input.branchId && replay.service.id === input.serviceId) {
+          return this.confirmation(replay, branch, input);
+        }
+      }
 
       // Cheap pre-check before a customer record is written, so a stale slot
       // does not leave behind a customer who never booked. book() re-checks
@@ -167,6 +201,7 @@ export class PublicBookingService {
 
       const booked = await this.appointments.book(
         {
+          idempotencyKey: input.idempotencyKey,
           branchId: input.branchId,
           serviceId: input.serviceId,
           customerId: customer.id,
@@ -176,9 +211,11 @@ export class PublicBookingService {
           customerNote: input.note ?? null,
           // Anyone can type anyone's phone number. When the record it matched
           // disagrees with what was typed, staff see who actually booked.
-          internalNote: customer.submittedDiffers
-            ? `Booked online as: ${customer.submittedDiffers}. These details differ from the customer record, which was matched by phone or email and not verified.`
-            : null,
+          internalNote: !customer.submittedDiffers
+            ? null
+            : customer.reused
+              ? `Booked online as: ${customer.submittedDiffers}. These details differ from the customer record, which was matched by phone and not verified.`
+              : `Booked online with ${customer.submittedDiffers}.`,
           promotionCode: input.promotionCode,
         },
         { publicOnly: true },
@@ -187,7 +224,16 @@ export class PublicBookingService {
       this.logger.log(
         `Online booking ${booked.appointmentNumber} (${customer.reused ? 'existing' : 'new'} customer)`,
       );
+      return this.confirmation(booked, branch, input);
+    }
+  }
 
+  private async confirmation(
+    booked: BookedAppointment,
+    branch: { name: string; address: unknown; phone: unknown },
+    input: CreatePublicBookingDto,
+  ) {
+    {
       // The confirmation. No internal ids: the appointment number is the
       // reference a customer quotes, and whether their contact details matched
       // an existing record is not something an anonymous response reveals.
@@ -216,7 +262,7 @@ export class PublicBookingService {
          */
         payment: await this.onlinePayments.publicOffer(this.context.requireCompanyId(), booked.id),
       };
-    });
+    }
   }
 
   /**

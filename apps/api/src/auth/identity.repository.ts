@@ -78,26 +78,19 @@ export class IdentityRepository {
   }
 
   /**
-   * Count a failed attempt and lock the account after a threshold.
+   * Count a failed attempt against the account.
    *
-   * Lockout is per account rather than per IP because the credential is what is
-   * being attacked. It is a blunt instrument — an attacker can lock a known
-   * account out — so the window is short and it is a stopgap until per-IP rate
-   * limiting lands at the edge.
+   * A durable figure for the audit trail and for support; it is cleared by a
+   * successful sign-in or a password reset. It deliberately locks nothing: a
+   * lock set by wrong guesses is a lock an attacker can hold on someone else's
+   * account. Slowing the guesser is LoginAttemptsService's job.
    */
-  async recordStaffLoginFailure(userAccountId: string, threshold = 10): Promise<void> {
-    const updated = await this.prisma.userAccount.update({
-      where: { id: userAccountId },
+  async recordStaffLoginFailure(userAccountId: string): Promise<void> {
+    await this.prisma.userAccount.updateMany({
+      // Bounded: the column is a smallint and nothing else stops it climbing.
+      where: { id: userAccountId, failedLoginCount: { lt: FAILED_LOGIN_COUNT_CAP } },
       data: { failedLoginCount: { increment: 1 } },
-      select: { failedLoginCount: true },
     });
-
-    if (updated.failedLoginCount >= threshold) {
-      await this.prisma.userAccount.update({
-        where: { id: userAccountId },
-        data: { lockedUntil: new Date(Date.now() + 15 * 60_000), failedLoginCount: 0 },
-      });
-    }
   }
 
   // -------------------------------------------------------------------------
@@ -429,6 +422,24 @@ export class IdentityRepository {
     return sessions.map((s) => s.id);
   }
 
+  /**
+   * Whether a session row still stands: present, not revoked, not expired.
+   *
+   * The durable answer behind SessionDenyList. Read on the platform connection
+   * for every realm: a customer session is tenant-scoped, but the caller holds
+   * only a session id here and the lookup is by primary key.
+   */
+  async isSessionLive(realm: 'staff' | 'platform' | 'customer', sessionId: string): Promise<boolean> {
+    const args = { where: { id: sessionId }, select: { revokedAt: true, expiresAt: true } };
+    const row =
+      realm === 'staff'
+        ? await this.prisma.userSession.findUnique(args)
+        : realm === 'platform'
+          ? await this.prisma.platformSession.findUnique(args)
+          : await this.prisma.customerSession.findUnique(args);
+    return row !== null && row.revokedAt === null && row.expiresAt.getTime() > Date.now();
+  }
+
   async revokeStaffSession(sessionId: string): Promise<void> {
     await this.prisma.userSession.updateMany({
       where: { id: sessionId, revokedAt: null },
@@ -533,22 +544,13 @@ export class IdentityRepository {
     });
   }
 
-  /**
-   * Count a failed platform sign-in and lock the account after a threshold.
-   * Stricter than staff (5, not 10): these accounts can reach every company.
-   */
-  async recordPlatformLoginFailure(platformUserId: string, threshold = 5): Promise<void> {
-    const updated = await this.prisma.platformUser.update({
-      where: { id: platformUserId },
+  /** As `recordStaffLoginFailure`: counted, never locked. */
+  async recordPlatformLoginFailure(platformUserId: string): Promise<void> {
+    await this.prisma.platformUser.updateMany({
+      where: { id: platformUserId, failedLoginCount: { lt: FAILED_LOGIN_COUNT_CAP } },
       data: { failedLoginCount: { increment: 1 } },
-      select: { failedLoginCount: true },
     });
-
-    if (updated.failedLoginCount >= threshold) {
-      await this.prisma.platformUser.update({
-        where: { id: platformUserId },
-        data: { lockedUntil: new Date(Date.now() + 15 * 60_000), failedLoginCount: 0 },
-      });
-    }
   }
 }
+
+const FAILED_LOGIN_COUNT_CAP = 30_000;

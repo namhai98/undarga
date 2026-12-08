@@ -137,6 +137,37 @@ describe('PortalShell sign-in', () => {
     expect(screen.queryByText('portal content')).not.toBeInTheDocument();
   });
 
+  it('asks for the booking phone number when the email was never proved, and sends it with the same code', async () => {
+    route({
+      'POST /api/v1/customer/auth/nomin/refresh': () => apiError(401, 'SESSION_REVOKED'),
+      'POST /api/v1/customer/auth/nomin/request-code': () => json(envelope({ sent: true, expiresInSeconds: 600 }), 202),
+      'POST /api/v1/customer/auth/nomin/verify': () => apiError(403, 'OWNERSHIP_CONFIRMATION_REQUIRED'),
+    });
+    renderWithProviders(
+      <PortalShell slug={SLUG}>
+        <p>portal content</p>
+      </PortalShell>,
+    );
+    await userEvent.type(await screen.findByLabelText('Email'), 'saraa@example.com');
+    await userEvent.click(screen.getByRole('button', { name: 'Email me a code' }));
+    await userEvent.type(await screen.findByLabelText('Code'), '123456');
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    const phone = await screen.findByLabelText('Phone number you booked with');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeDisabled();
+    await userEvent.type(phone, '99112233');
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await waitFor(() =>
+      expect(bodies('POST', '/api/v1/customer/auth/nomin/verify')).toEqual([
+        { email: 'saraa@example.com', code: '123456' },
+        { email: 'saraa@example.com', code: '123456', phone: '99112233' },
+      ]),
+    );
+    expect(screen.queryByText('portal content')).not.toBeInTheDocument();
+  });
+
   it('restores a session from the refresh cookie on reload', async () => {
     route({
       'POST /api/v1/customer/auth/nomin/refresh': () =>

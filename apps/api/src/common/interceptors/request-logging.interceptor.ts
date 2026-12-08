@@ -37,7 +37,7 @@ export class RequestLoggingInterceptor implements NestInterceptor {
       const actor = this.context.actor;
 
       const parts = [
-        `${request.method} ${request.path}`,
+        `${request.method} ${loggablePath(request.path)}`,
         `${response.statusCode}`,
         `${ms.toFixed(1)}ms`,
         `req=${request.requestId ?? '-'}`,
@@ -61,4 +61,15 @@ export class RequestLoggingInterceptor implements NestInterceptor {
       }),
     );
   }
+}
+
+/**
+ * The request path as it may be written to a log.
+ *
+ * A signed download's token IS its authorisation (files/signed/:token) and is
+ * valid until it expires; anyone who can read the logs could replay it. The
+ * route is kept, the token is not.
+ */
+export function loggablePath(path: string): string {
+  return path.replace(/(\/files\/signed\/)[^/]+/, '$1[redacted]');
 }

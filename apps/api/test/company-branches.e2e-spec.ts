@@ -243,6 +243,28 @@ describe('company and branch management', () => {
       expect(row.purgeAfter).not.toBeNull();
     });
 
+    it('lets only the owner cancel, although ADMIN holds company:write', async () => {
+      const admin = await memberWithRole(SYSTEM_ROLES.ADMIN);
+
+      const viaDelete = await request(http)
+        .delete(companyUrl())
+        .set('Authorization', `Bearer ${admin}`)
+        .expect(403);
+      expect(viaDelete.body.error.code).toBe('PERMISSION_DENIED');
+
+      const viaPost = await request(http)
+        .post(`${companyUrl()}/deactivate`)
+        .set('Authorization', `Bearer ${admin}`)
+        .send({ reason: 'Not mine to close' })
+        .expect(403);
+      expect(viaPost.body.error.code).toBe('PERMISSION_DENIED');
+
+      const row = await harness.prisma.company.findUniqueOrThrow({
+        where: { id: world.companyA.id },
+      });
+      expect(row.status).not.toBe('CANCELED');
+    });
+
     it('locks everyone out once cancelled, so it is one-way', async () => {
       /**
        * Not a limitation to work around — the reason `POST /deactivate` has no

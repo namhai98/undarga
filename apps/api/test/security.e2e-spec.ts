@@ -169,6 +169,24 @@ describe('security hardening', () => {
       expect(res.status).toBe(401);
     });
 
+    it('keeps the tenancy configuration for operators, and the probes for everyone', async () => {
+      // An orchestrator has no credentials: the probes answer anyone.
+      expect((await request(http).get('/api/v1/health')).status).toBe(200);
+      expect((await request(http).get('/api/v1/health/ready')).status).toBe(200);
+
+      // How tenants are resolved and which models skip the guard is not for
+      // the internet, nor for a company's own staff.
+      expect((await request(http).get('/api/v1/health/tenancy')).status).toBe(401);
+      expect(
+        (await request(http).get('/api/v1/health/tenancy').set(auth(ownerA))).status,
+      ).toBe(401);
+
+      const operator = await harness.platformToken(world.operator.email);
+      const res = await request(http).get('/api/v1/health/tenancy').set(auth(operator));
+      expect(res.status).toBe(200);
+      expect(JSON.stringify(res.body)).toContain('poolingMode');
+    });
+
     it('a platform operator cannot use company routes that did not opt in', async () => {
       const operator = await harness.platformToken(world.operator.email);
       const res = await request(http)
@@ -424,39 +442,49 @@ describe('security hardening', () => {
   // Platform login lockout
   // ===========================================================================
 
-  describe('platform sign-in lockout', () => {
-    it('locks an operator after five wrong passwords, even for the right one', async () => {
+  describe('platform sign-in limits', () => {
+    it('slows the caller after three wrong passwords, and never locks the operator', async () => {
       const email = world.weakOperator.email;
-      for (let i = 0; i < 5; i += 1) {
+      for (let i = 0; i < 3; i += 1) {
         const res = await request(http)
           .post('/api/v1/platform/auth/login')
           .send({ email, password: 'wrong-password-123' });
         expect(res.status).toBe(401);
+        // Indistinguishable from any other failure.
+        expect(res.body.error.code).toBe('INVALID_CREDENTIALS');
       }
-      const locked = await request(http)
+      // The same caller now waits — even with the right password.
+      const slowed = await request(http)
         .post('/api/v1/platform/auth/login')
         .send({ email, password: TEST_PASSWORD });
-      expect(locked.status).toBe(401);
-      // Indistinguishable from a wrong password.
-      expect(locked.body.error.code).toBe('INVALID_CREDENTIALS');
+      expect(slowed.status).toBe(429);
+      expect(slowed.body.error.code).toBe('TOO_MANY_ATTEMPTS');
+      expect(Number(slowed.headers['retry-after'])).toBeGreaterThan(0);
 
+      // The account itself is not locked: that was the hole. Anyone who knew
+      // an operator's email could keep them out by guessing (auth-resilience
+      // e2e proves the operator still gets in from their own address).
       const row = await harness.prisma.platformUser.findUniqueOrThrow({
         where: { id: world.weakOperator.id },
       });
-      expect(row.lockedUntil!.getTime()).toBeGreaterThan(Date.now());
+      expect(row.lockedUntil).toBeNull();
+      expect(row.failedLoginCount).toBe(3);
+    });
 
-      // Unlocks when the lock lapses, and a success resets the counter.
+    it('still honours a lock an operator set by hand', async () => {
       await harness.prisma.platformUser.update({
-        where: { id: row.id },
-        data: { lockedUntil: new Date(Date.now() - 1000) },
+        where: { id: world.provisioner.id },
+        data: { lockedUntil: new Date(Date.now() + 60_000) },
       });
-      const ok = await request(http)
+      const locked = await request(http)
         .post('/api/v1/platform/auth/login')
-        .send({ email, password: TEST_PASSWORD });
-      expect(ok.status).toBe(200);
-      const after = await harness.prisma.platformUser.findUniqueOrThrow({ where: { id: row.id } });
-      expect(after.failedLoginCount).toBe(0);
-      expect(after.lockedUntil).toBeNull();
+        .send({ email: world.provisioner.email, password: TEST_PASSWORD });
+      expect(locked.status).toBe(401);
+      expect(locked.body.error.code).toBe('INVALID_CREDENTIALS');
+      await harness.prisma.platformUser.update({
+        where: { id: world.provisioner.id },
+        data: { lockedUntil: null },
+      });
     });
   });
 
@@ -503,6 +531,22 @@ describe('security hardening', () => {
         .set('Cookie', await cookieFor())
         .set('Origin', 'https://evil.example');
       expect(res.status).toBe(403);
+    });
+
+    it('refuses a sign-in driven from a foreign origin, so a page cannot plant its own session', async () => {
+      const res = await request(http)
+        .post('/api/v1/auth/login')
+        .set('Origin', 'https://evil.example')
+        .type('form')
+        .send({ email: world.userA.email, password: TEST_PASSWORD });
+      expect(res.status).toBe(403);
+      expect(res.headers['set-cookie']).toBeUndefined();
+
+      const portal = await request(http)
+        .post(`/api/v1/customer/auth/${world.companyA.slug}/verify`)
+        .set('Origin', 'https://evil.example')
+        .send({ email: 'someone@example.com', code: '000000' });
+      expect(portal.status).toBe(403);
     });
 
     it('refuses a customer-portal refresh from a foreign origin', async () => {

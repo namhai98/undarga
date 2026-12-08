@@ -2,7 +2,7 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { SYSTEM_ROLES } from '../src/authz/permissions';
 import { createTestHarness, type TestHarness } from './support/test-app';
-import { seedWorld, type SeededWorld } from './support/seed';
+import { seedWorld, TEST_PASSWORD, type SeededWorld } from './support/seed';
 
 /**
  * ===========================================================================
@@ -117,6 +117,75 @@ describe('company provisioning', () => {
       });
       expect(account?.passwordHash).toBeNull();
       expect(account?.status).toBe('INVITED');
+    });
+
+    it('hands a brand-new owner a one-time link, stored only as a hash', async () => {
+      const res = await provision(validBody()).expect(201);
+      const { owner } = res.body.data;
+
+      expect(owner.invitation).toMatchObject({
+        id: expect.any(String),
+        token: expect.any(String),
+        expiresAt: expect.any(String),
+      });
+      const row = await harness.prisma.companyInvitation.findUniqueOrThrow({
+        where: { id: owner.invitation.id },
+        include: { roles: { include: { role: true } } },
+      });
+      expect(row.companyUserId).toBe(owner.companyUserId);
+      expect(row.tokenHash).not.toContain(owner.invitation.token);
+      expect(row.roles.map((r) => r.role.key)).toEqual([SYSTEM_ROLES.OWNER]);
+
+      const audit = await harness.prisma.auditLog.findMany({
+        where: { action: 'platform.company.provisioned', resourceId: res.body.data.company.id },
+      });
+      expect(JSON.stringify(audit)).not.toContain(owner.invitation.token);
+    });
+
+    it('does not hand the company to an account whose address was never verified', async () => {
+      /**
+       * Accepting an invitation creates an ACTIVE account without proving the
+       * address, so anyone can register one for an email they do not control.
+       * Treating that as the owner would give them the company on the spot.
+       */
+      const squatted = `squat-${Date.now()}@example.com`;
+      const known = await harness.prisma.userAccount.findFirstOrThrow({
+        where: { id: world.userA.id },
+        select: { passwordHash: true },
+      });
+      const account = await harness.prisma.userAccount.create({
+        data: {
+          email: squatted,
+          fullName: 'Not The Owner',
+          status: 'ACTIVE',
+          passwordHash: known.passwordHash,
+          emailVerifiedAt: null,
+        },
+      });
+
+      const res = await provision({
+        ...validBody(),
+        owner: { email: squatted, fullName: 'Real Owner' },
+      }).expect(201);
+      const { owner, company } = res.body.data;
+
+      expect(owner).toMatchObject({
+        userAccountId: account.id,
+        status: 'INVITED',
+        accountCreated: false,
+        requiresInvitation: true,
+      });
+      expect(owner.invitation.token).toEqual(expect.any(String));
+
+      // Signed in as the squatter, the new company is not among theirs.
+      const login = await request(http)
+        .post('/api/v1/auth/login')
+        .send({ email: squatted, password: TEST_PASSWORD })
+        .expect(200);
+      await request(http)
+        .get(`/api/v1/companies/${company.id}`)
+        .set('Authorization', `Bearer ${login.body.data.accessToken}`)
+        .expect((r) => expect([403, 404]).toContain(r.status));
     });
 
     it('reuses an existing account and admits that owner immediately', async () => {

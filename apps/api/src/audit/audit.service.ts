@@ -169,17 +169,66 @@ export class AuditService {
 
   private async writeCompanyRow(companyId: string, row: AuditRow): Promise<void> {
     await this.tenantDb.runInCompany(companyId, async (tx) => {
-      const prevHash = this.config.audit.hashChain
-        ? await this.lockAndReadPreviousHash(tx, companyId)
-        : null;
+      if (!this.config.audit.hashChain) {
+        await tx.auditLog.create({
+          data: { ...toPrismaData(row), prevHash: null, rowHash: hashRow(row, null) },
+        });
+        return;
+      }
+
+      const previous = await this.lockAndReadPrevious(tx, companyId);
+      // The row's place in the chain is decided HERE, under the lock — not by
+      // the clock reading taken before waiting for it. Two writers that read
+      // the clock in one order and won the lock in the other would otherwise
+      // store a chain whose links run against its timestamps, and no reader
+      // could walk it. Strictly after the previous row, too: a tie (or another
+      // instance's slower clock) would leave the order to chance.
+      const now = new Date();
+      const chained: AuditRow = {
+        ...row,
+        occurredAt:
+          previous && previous.occurredAt.getTime() >= now.getTime()
+            ? new Date(previous.occurredAt.getTime() + 1)
+            : now,
+      };
+      const prevHash = previous?.rowHash ?? null;
 
       await tx.auditLog.create({
         data: {
-          ...toPrismaData(row),
+          ...toPrismaData(chained),
           prevHash,
-          rowHash: hashRow(row, prevHash),
+          rowHash: hashRow(chained, prevHash),
         },
       });
+    });
+  }
+
+  /**
+   * Walk one company's chain in order and report the first row whose
+   * `prev_hash` is not the hash of the row before it — a row removed, inserted
+   * or reordered. Rows written with the chain switched off (no `prev_hash`)
+   * start a new run rather than break one.
+   */
+  async verifyChain(companyId: string): Promise<{ rows: number; brokenAt: string | null }> {
+    return this.tenantDb.runInCompany(companyId, async (tx) => {
+      const rows = await tx.$queryRaw<
+        Array<{ id: string; prev_hash: Buffer | null; row_hash: Buffer }>
+      >(
+        Prisma.sql`
+          SELECT id, prev_hash, row_hash
+            FROM audit_log
+           WHERE company_id = ${companyId}::uuid
+           ORDER BY occurred_at ASC, id ASC
+        `,
+      );
+      let previous: Buffer | null = null;
+      for (const row of rows) {
+        if (row.prev_hash && (!previous || !row.prev_hash.equals(previous))) {
+          return { rows: rows.length, brokenAt: row.id };
+        }
+        previous = row.row_hash;
+      }
+      return { rows: rows.length, brokenAt: null };
     });
   }
 
@@ -211,7 +260,10 @@ export class AuditService {
    * The lock is transaction-scoped, so it is released on COMMIT or ROLLBACK
    * with no possibility of leaking.
    */
-  private async lockAndReadPreviousHash(tx: TenantTx, companyId: string): Promise<Buffer | null> {
+  private async lockAndReadPrevious(
+    tx: TenantTx,
+    companyId: string,
+  ): Promise<{ rowHash: Buffer; occurredAt: Date } | null> {
     // `$executeRaw`, not `$queryRaw`.
     //
     // `pg_advisory_xact_lock` returns `void`, and Prisma 5's $queryRaw tries to
@@ -224,9 +276,9 @@ export class AuditService {
     // which needs no deserialization.
     await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${companyId}))`);
 
-    const rows = await tx.$queryRaw<Array<{ row_hash: Buffer }>>(
+    const rows = await tx.$queryRaw<Array<{ row_hash: Buffer; occurred_at: Date }>>(
       Prisma.sql`
-        SELECT row_hash
+        SELECT row_hash, occurred_at
           FROM audit_log
          WHERE company_id = ${companyId}::uuid
          ORDER BY occurred_at DESC, id DESC
@@ -234,7 +286,8 @@ export class AuditService {
       `,
     );
 
-    return rows[0]?.row_hash ?? null;
+    const last = rows[0];
+    return last ? { rowHash: last.row_hash, occurredAt: last.occurred_at } : null;
   }
 }
 

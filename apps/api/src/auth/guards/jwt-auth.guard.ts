@@ -85,7 +85,11 @@ export class JwtAuthGuard implements CanActivate {
     // "why am I seeing logged-out content" undebuggable.
     const claims = this.tokens.verifyAny(token, allowedRealms);
 
-    if (await this.denyList.isRevoked(claims.sid)) {
+    // Operators, and anything that changes data, are confirmed against the
+    // session row itself; reads by staff and customers may be answered from
+    // the shared cache. Either way "could not find out" is a 503, never a pass.
+    const strict = claims.aud === 'platform' || !SAFE_METHODS.has(request.method);
+    if (await this.denyList.isRevoked(claims.sid, claims.aud, { strict })) {
       throw new SessionRevokedError();
     }
 
@@ -150,6 +154,8 @@ export class JwtAuthGuard implements CanActivate {
     }
   }
 }
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 function extractBearer(header?: string): string | null {
   if (!header) return null;

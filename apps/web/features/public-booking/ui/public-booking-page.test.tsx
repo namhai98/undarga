@@ -4,6 +4,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderWithProviders } from '@/test/render';
 import { PublicBookingPage } from './public-booking-page';
 
+const refresh = vi.fn();
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: vi.fn(), push: vi.fn(), refresh }),
+  usePathname: () => '/book/lotus',
+}));
+
 const envelope = (data: unknown) => ({ data, meta: { requestId: 'r' } });
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -172,6 +178,54 @@ describe('PublicBookingPage', () => {
     await user.click(screen.getByRole('button', { name: /Confirm booking/ }));
 
     expect(await screen.findByText('Server says no.')).toBeInTheDocument();
+  });
+
+  it('does not say "not booked" when no answer came back, and retries as the same booking', async () => {
+    const keys: unknown[] = [];
+    vi.stubGlobal(
+      'fetch',
+      api((body) => {
+        keys.push((body as { idempotencyKey?: string }).idempotencyKey);
+        // The first request reaches nobody the browser can hear from.
+        if (keys.length === 1) throw new TypeError('Failed to fetch');
+        return json(envelope(confirmation), 201);
+      }),
+    );
+    const user = userEvent.setup();
+
+    renderWithProviders(<PublicBookingPage companySlug="lotus" />);
+    await reachDetails(user);
+    await user.type(screen.getByLabelText('First name'), 'Nomin');
+    await user.type(screen.getByLabelText('Phone'), '99112233');
+    await user.click(screen.getByRole('button', { name: /Confirm booking/ }));
+
+    expect(await screen.findByText('Booking not confirmed')).toBeInTheDocument();
+    expect(screen.getByText(/will not be booked twice/)).toBeInTheDocument();
+    expect(screen.queryByText('Not booked')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: /Confirm booking/ }));
+    expect(await screen.findByText(/You’re booked/)).toBeInTheDocument();
+    // The retry is the same request to the server: one key, sent twice.
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it('keeps what the visitor picked and typed when they change language', async () => {
+    vi.stubGlobal('fetch', api(() => json(envelope(confirmation), 201)));
+    const user = userEvent.setup();
+
+    renderWithProviders(<PublicBookingPage companySlug="lotus" />);
+    await reachDetails(user);
+    await user.type(screen.getByLabelText('First name'), 'Nomin');
+
+    await user.click(screen.getByRole('button', { name: 'Монгол' }));
+
+    // The server is asked for the new language; the page is not thrown away.
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(document.cookie).toContain('=mn');
+    expect(screen.getByRole('heading', { name: 'Your details' })).toBeInTheDocument();
+    expect(screen.getByLabelText('First name')).toHaveValue('Nomin');
   });
 
   it('explains a failed booking without claiming success', async () => {

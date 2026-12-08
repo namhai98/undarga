@@ -92,6 +92,13 @@ export class CalendarAccessService {
     provider: CalendarProvider,
     tokens: { accessToken: string; refreshToken: string | null },
   ): Promise<string> {
+    // Someone else — another instance's sync, a request — may have refreshed
+    // this connection since the caller read it. Their tokens are the current
+    // ones: refreshing again with the old refresh token would, with a provider
+    // that rotates them, be refused and flag a healthy connection.
+    const adopted = await this.adoptNewer(connection, tokens);
+    if (adopted) return adopted;
+
     if (!tokens.refreshToken) {
       await this.needsReauth(connection, 'The calendar access expired. Reconnect it.');
       throw new CalendarProviderError('AUTH', 'No refresh token.');
@@ -114,6 +121,10 @@ export class CalendarAccessService {
       return merged.accessToken;
     } catch (error) {
       if (error instanceof CalendarProviderError && error.kind === 'AUTH') {
+        // Refused because another refresh got there between the check above
+        // and this call? Then theirs worked, and the connection is fine.
+        const raced = await this.adoptNewer(connection, tokens).catch(() => null);
+        if (raced) return raced;
         await this.needsReauth(
           connection,
           'The calendar access was revoked or expired. Reconnect it.',
@@ -121,6 +132,35 @@ export class CalendarAccessService {
       }
       throw error;
     }
+  }
+
+  /**
+   * If the stored credentials are no longer the ones the caller holds, take
+   * them: returns the stored access token, or null when nothing changed.
+   */
+  private async adoptNewer(
+    connection: ConnectionRef,
+    tokens: { accessToken: string; refreshToken: string | null },
+  ): Promise<string | null> {
+    const stored = await this.db.runInCompany(connection.companyId, (tx) =>
+      tx.calendarConnection.findFirst({
+        where: { id: connection.id, companyId: connection.companyId },
+        select: { credentials: true, accessTokenExpiresAt: true },
+      }),
+    );
+    if (!stored || stored.credentials === connection.credentials) return null;
+
+    let current;
+    try {
+      current = this.registry.open(connection.companyId, connection.employeeId, stored.credentials);
+    } catch {
+      return null;
+    }
+    connection.credentials = stored.credentials;
+    connection.accessTokenExpiresAt = stored.accessTokenExpiresAt;
+    tokens.accessToken = current.accessToken;
+    tokens.refreshToken = current.refreshToken;
+    return current.accessToken;
   }
 
   async needsReauth(

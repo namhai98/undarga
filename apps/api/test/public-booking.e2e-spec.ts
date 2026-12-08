@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { createTestHarness, type TestHarness } from './support/test-app';
@@ -301,6 +302,42 @@ describe('public booking', () => {
       expect(['Ari', 'Bat']).toContain(res.body.data.employee.name);
     });
 
+    it('answers a repeated request with the booking it already made', async () => {
+      const who = customer();
+      const key = randomUUID();
+      const count = () =>
+        harness.prisma.appointment.count({ where: { companyId: world.companyA.id } });
+
+      // "Anyone": a second copy would otherwise take the other person's time too.
+      const body = { startsAt: at(day(12), '10:00'), customer: who, idempotencyKey: key };
+      const first = await book(body);
+      expect(first.status).toBe(201);
+      const before = await count();
+
+      const again = await book(body);
+      expect(again.status).toBe(201);
+      expect(again.body.data.appointmentNumber).toBe(first.body.data.appointmentNumber);
+      expect(again.body.data.employee).toEqual(first.body.data.employee);
+      expect(await count()).toBe(before);
+
+      // Two copies at once, a named person: one booking, and neither copy is
+      // told the time was taken.
+      const racedBody = {
+        employeeId: e1,
+        startsAt: at(day(12), '13:00'),
+        customer: who,
+        idempotencyKey: randomUUID(),
+      };
+      const raced = await Promise.all([book(racedBody), book(racedBody)]);
+      expect(raced.map((r) => r.status)).toEqual([201, 201]);
+      expect(raced[0].body.data.appointmentNumber).toBe(raced[1].body.data.appointmentNumber);
+      expect(await count()).toBe(before + 1);
+
+      // A key is not a way to read someone else's booking for another service.
+      const other = await book({ ...body, serviceId: notBookable });
+      expect(other.status).not.toBe(201);
+    });
+
     it('reuses the company’s existing customer by phone, without editing it', async () => {
       const existing = await harness.prisma.companyCustomer.findUniqueOrThrow({
         where: { id: world.companyA.customerId },
@@ -341,7 +378,9 @@ describe('public booking', () => {
       expect(appt.internalNote).toBeNull();
     });
 
-    it('reuses by email when the phone is new', async () => {
+    it('does not reuse a record because its email was typed with a new phone', async () => {
+      // Typing an address proves nothing. Attaching the booking to that
+      // record would show a stranger's booking in its owner's portal.
       const email = `repeat-${Date.now()}@example.com`;
       const first = await book({ employeeId: e2, startsAt: at(day(2), '09:00'), customer: customer({ email }) });
       const second = await book({ employeeId: e2, startsAt: at(day(2), '11:00'), customer: customer({ email }) });
@@ -353,9 +392,14 @@ describe('public booking', () => {
             in: [first.body.data.appointmentNumber, second.body.data.appointmentNumber],
           },
         },
-        select: { customerId: true },
+        orderBy: { startsAt: 'asc' },
+        select: { customerId: true, internalNote: true, customer: { select: { email: true } } },
       });
-      expect(new Set(rows.map((r) => r.customerId)).size).toBe(1);
+      expect(new Set(rows.map((r) => r.customerId)).size).toBe(2);
+      // The first booker keeps the address (unproved); the second has none.
+      expect(rows.map((r) => r.customer.email)).toEqual([email, null]);
+      expect(rows[0]!.internalNote).toBeNull();
+      expect(rows[1]!.internalNote).toContain(email);
     });
 
     it('never reuses another company’s customer with the same phone', async () => {

@@ -10,7 +10,12 @@ import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useCan } from '@/features/auth';
 import { errorText, selectClass } from '@/lib/form';
-import type { CreatedInvitation, Member, MemberRole } from '@/services/members.service';
+import {
+  invitationLink,
+  type CreatedInvitation,
+  type Member,
+  type MemberRole,
+} from '@/services/members.service';
 import { RolesCard } from './roles-card';
 import {
   useInvitations,
@@ -18,6 +23,7 @@ import {
   useMemberRoles,
   useMembers,
   useRemoveMember,
+  useResendInvitation,
   useRevokeInvitation,
   useSetMemberRoles,
 } from '../api/use-members';
@@ -228,6 +234,7 @@ function InviteCard() {
   const invitations = useInvitations(true);
   const invite = useInvite();
   const revoke = useRevokeInvitation();
+  const resend = useResendInvitation();
   const [email, setEmail] = useState('');
   const [role, setRole] = useState('');
   const [created, setCreated] = useState<CreatedInvitation | null>(null);
@@ -252,7 +259,7 @@ function InviteCard() {
         <CardTitle className="text-base">{t('Invite someone')}</CardTitle>
         <CardDescription>
           {t(
-            'You get a one-time link to send them yourself. It is shown once and expires after a few days.',
+            'They get a one-time link by email. Only they can open it, and it expires after a few days.',
           )}
         </CardDescription>
       </CardHeader>
@@ -316,6 +323,18 @@ function InviteCard() {
                     type="button"
                     size="sm"
                     variant="ghost"
+                    disabled={resend.isPending}
+                    aria-label={t('Send a new link to {email}', { email: i.email })}
+                    onClick={() =>
+                      resend.mutate(i.id, { onSuccess: (result) => setCreated(result) })
+                    }
+                  >
+                    {t('Send a new link')}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
                     disabled={revoke.isPending}
                     aria-label={t('Cancel the invitation for {email}', { email: i.email })}
                     onClick={() => revoke.mutate(i.id)}
@@ -335,9 +354,22 @@ function InviteCard() {
 function InviteLink({ invitation }: { invitation: CreatedInvitation }) {
   const t = useT();
   const [copied, setCopied] = useState(false);
-  const link =
-    invitation.acceptUrl ??
-    `${typeof window === 'undefined' ? '' : window.location.origin}/invitations/accept?token=${encodeURIComponent(invitation.token)}`;
+  const link = invitationLink(invitation);
+
+  // The normal case: the link went to their mailbox and is not shown to you.
+  if (!link) {
+    return invitation.delivery === 'NOT_SENT' ? (
+      <p role="alert" className="text-destructive text-sm">
+        {t('The invitation was created, but the email to')} <strong>{invitation.email}</strong>{' '}
+        {t('could not be sent. Use “Send a new link” to try again.')}
+      </p>
+    ) : (
+      <p role="status" className="border-border/60 rounded-lg border p-3 text-sm">
+        {t('An invitation link was emailed to')} <strong>{invitation.email}</strong>.{' '}
+        {t('Only they can open it.')}
+      </p>
+    );
+  }
 
   return (
     <div role="status" className="border-border/60 grid gap-2 rounded-lg border p-3 text-sm">

@@ -298,6 +298,57 @@ describe('billing', () => {
   });
 
   // ===========================================================================
+  describe('one currency, the company’s own days', () => {
+    it('refuses a payment in a currency the company does not trade in', async () => {
+      const res = await request(http)
+        .post(payUrl())
+        .set('Authorization', `Bearer ${ownerA}`)
+        .send({ customerId: world.companyA.customerId, amountMinor: '5000', method: 'CASH', currencyCode: 'USD' });
+      expect(res.status).toBe(400);
+      expect(JSON.stringify(res.body)).toMatch(/takes payments in MNT/);
+    });
+
+    it('filters the payments list by the company’s calendar day, as the reports do', async () => {
+      const appointmentId = await makeAppointment(10_000n);
+      const paid = await request(http)
+        .post(payUrl())
+        .set('Authorization', `Bearer ${ownerA}`)
+        .send({ appointmentId, amountMinor: '10000', method: 'CASH' })
+        .expect(201);
+      const id = paid.body.data.id as string;
+
+      // 07:30 on 8 June in the company's zone is still 7 June in UTC.
+      const company = await harness.prisma.company.findUniqueOrThrow({
+        where: { id: world.companyA.id },
+        select: { defaultTimezoneName: true },
+      });
+      await harness.prisma.company.update({
+        where: { id: world.companyA.id },
+        data: { defaultTimezoneName: 'Asia/Ulaanbaatar' },
+      });
+      await harness.prisma.payment.update({
+        where: { id },
+        data: { createdAt: new Date('2026-06-07T23:30:00.000Z') },
+      });
+
+      const ids = async (day: string) =>
+        (
+          await request(http)
+            .get(`${payUrl()}?from=${day}&to=${day}&limit=100`)
+            .set('Authorization', `Bearer ${ownerA}`)
+            .expect(200)
+        ).body.data.items.map((p: { id: string }) => p.id) as string[];
+
+      expect(await ids('2026-06-08')).toContain(id);
+      expect(await ids('2026-06-07')).not.toContain(id);
+
+      await harness.prisma.company.update({
+        where: { id: world.companyA.id },
+        data: { defaultTimezoneName: company.defaultTimezoneName },
+      });
+    });
+  });
+
   describe('refunds', () => {
     async function paidAppointment(totalMinor: bigint) {
       const appointmentId = await makeAppointment(totalMinor);
@@ -328,6 +379,40 @@ describe('billing', () => {
       });
       expect(appointment.refundedMinor).toBe(20_000n);
       expect(appointment.paymentStatus).toBe('PARTIALLY_REFUNDED');
+    });
+
+    it('records a retried refund once when the same idempotency key comes back', async () => {
+      const { paymentId } = await paidAppointment(50_000n);
+      const body = {
+        amountMinor: '20000',
+        reason: 'Sent twice by a flaky connection',
+        idempotencyKey: `refund-${Date.now()}-retry`,
+      };
+      const send = () =>
+        request(http)
+          .post(`${payUrl()}/${paymentId}/refund`)
+          .set('Authorization', `Bearer ${ownerA}`)
+          .send(body);
+
+      await send().expect(200);
+      const again = await send().expect(200);
+      expect(again.body.data).toMatchObject({ refundedMinor: '20000', refundableMinor: '30000' });
+      expect(await harness.prisma.refund.count({ where: { paymentId } })).toBe(1);
+
+      // Two at once with a fresh key: still one refund between them.
+      const raced = { ...body, idempotencyKey: `refund-${Date.now()}-race` };
+      const results = await Promise.all(
+        [0, 1].map(() =>
+          request(http)
+            .post(`${payUrl()}/${paymentId}/refund`)
+            .set('Authorization', `Bearer ${ownerA}`)
+            .send(raced),
+        ),
+      );
+      expect(results.map((r) => r.status)).toEqual([200, 200]);
+      expect(await harness.prisma.refund.count({ where: { paymentId } })).toBe(2);
+      const payment = await harness.prisma.payment.findUniqueOrThrow({ where: { id: paymentId } });
+      expect(payment.refundedMinor).toBe(40_000n);
     });
 
     it('refunds everything left when no amount is given', async () => {

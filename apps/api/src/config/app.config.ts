@@ -123,6 +123,7 @@ export class AppConfig {
       emailVerificationTtlHours: this.get('EMAIL_VERIFICATION_TTL_HOURS'),
       passwordResetTtlMinutes: this.get('PASSWORD_RESET_TTL_MINUTES'),
       platformMfaRequired: this.get('PLATFORM_MFA_REQUIRED'),
+      sessionRevocationStrict: this.get('SESSION_REVOCATION_STRICT'),
       /** Seals platform MFA secrets at rest (shared with provider credentials). */
       secretsKey: this.get('SECRETS_ENCRYPTION_KEY') ?? null,
       argon2: {

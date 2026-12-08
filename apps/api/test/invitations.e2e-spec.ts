@@ -1,6 +1,8 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { SYSTEM_ROLES } from '../src/authz/permissions';
+import { AppConfig } from '../src/config';
+import { MailerService } from '../src/mail/mailer.service';
 import { createTestHarness, type TestHarness } from './support/test-app';
 import { seedWorld, TEST_PASSWORD, type SeededWorld } from './support/seed';
 
@@ -84,7 +86,11 @@ describe('invitations', () => {
 
     return { ...res.body.data, ownerEmail } as {
       company: { id: string; slug: string };
-      owner: { userAccountId: string; companyUserId: string };
+      owner: {
+        userAccountId: string;
+        companyUserId: string;
+        invitation: { id: string; token: string };
+      };
       ownerEmail: string;
     };
   }
@@ -298,6 +304,71 @@ describe('invitations', () => {
       expect(res.body.error.details.permissions.length).toBeGreaterThan(0);
 
       expect(ownerEmail).toBeDefined();
+    });
+
+    /**
+     * Rotate returns a working token, so without the same rule a junior
+     * inviter could take over an invitation that grants more than they hold.
+     */
+    it('refuses to rotate or revoke an invitation that grants more than the caller holds', async () => {
+      const known = await harness.prisma.userAccount.findFirstOrThrow({
+        where: { id: world.userA.id },
+        select: { passwordHash: true },
+      });
+      const account = await harness.prisma.userAccount.create({
+        data: {
+          email: email(),
+          fullName: 'Junior Inviter',
+          status: 'ACTIVE',
+          passwordHash: known.passwordHash,
+        },
+      });
+      const membership = await harness.prisma.companyUser.create({
+        data: { companyId: world.companyA.id, userAccountId: account.id, status: 'ACTIVE' },
+      });
+      const role = await harness.prisma.companyRole.create({
+        data: { companyId: world.companyA.id, key: `JUNIOR_${unique++}`, name: 'Junior' },
+      });
+      await harness.prisma.companyRolePermission.createMany({
+        data: ['member:invite', 'member:read'].map((permissionKey) => ({
+          companyId: world.companyA.id,
+          roleId: role.id,
+          permissionKey,
+        })),
+      });
+      await harness.prisma.companyUserRole.create({
+        data: { companyId: world.companyA.id, companyUserId: membership.id, roleId: role.id },
+      });
+      const junior = await harness.staffTokenForCompany(account.email, world.companyA.id);
+
+      const adminInvite = await invite({ email: email(), roleKeys: [SYSTEM_ROLES.ADMIN] }).expect(
+        201,
+      );
+      const id = adminInvite.body.data.id as string;
+
+      const rotated = await request(http)
+        .post(`/api/v1/members/invitations/${id}/rotate`)
+        .set('Authorization', `Bearer ${junior}`)
+        .send({})
+        .expect(403);
+      expect(rotated.body.error.code).toBe('PRIVILEGE_ESCALATION_BLOCKED');
+      expect(JSON.stringify(rotated.body)).not.toMatch(/token/i);
+
+      await request(http)
+        .delete(`/api/v1/members/invitations/${id}`)
+        .set('Authorization', `Bearer ${junior}`)
+        .expect(403);
+
+      // The owner's link still works: the refused calls changed nothing.
+      await preview(adminInvite.body.data.token).expect(200);
+
+      // And the same caller may still manage an invitation within their reach.
+      const own = await invite({ email: email(), roleKeys: [role.key] }, junior).expect(201);
+      await request(http)
+        .post(`/api/v1/members/invitations/${own.body.data.id}/rotate`)
+        .set('Authorization', `Bearer ${junior}`)
+        .send({})
+        .expect(200);
     });
   });
 
@@ -554,6 +625,41 @@ describe('invitations', () => {
         where: { companyId: world.companyA.id, userAccountId: account.id },
       });
       expect(memberships).toBe(1);
+    });
+
+    it('lets a removed member be invited back, with only the new roles', async () => {
+      const to = email();
+      const first = await invite({ email: to, roleKeys: [SYSTEM_ROLES.ADMIN] }).expect(201);
+      const joined = await accept({
+        token: first.body.data.token,
+        fullName: 'Comes Back',
+        password: 'a-perfectly-fine-password',
+      }).expect(200);
+      const companyUserId = joined.body.data.companyUserId as string;
+
+      await request(http)
+        .delete(`/api/v1/members/${companyUserId}`)
+        .set('Authorization', `Bearer ${ownerA}`)
+        .expect(204);
+
+      const second = await invite({ email: to, roleKeys: [SYSTEM_ROLES.EMPLOYEE] }).expect(201);
+      const login = await request(http)
+        .post('/api/v1/auth/login')
+        .send({ email: to, password: 'a-perfectly-fine-password' })
+        .expect(200);
+      const back = await accept(
+        { token: second.body.data.token },
+        login.body.data.accessToken as string,
+      ).expect(200);
+
+      // The same row, live again — and holding only what this invitation gave.
+      expect(back.body.data.companyUserId).toBe(companyUserId);
+      const row = await harness.prisma.companyUser.findUniqueOrThrow({
+        where: { id: companyUserId },
+        include: { roles: { include: { role: true } } },
+      });
+      expect(row).toMatchObject({ status: 'ACTIVE', deletedAt: null, isOwner: false });
+      expect(row.roles.map((r) => r.role.key)).toEqual([SYSTEM_ROLES.EMPLOYEE]);
     });
 
     it('refuses a revoked invitation with the same answer as an unknown one', async () => {
@@ -832,23 +938,26 @@ describe('invitations', () => {
       });
       expect(before.status).toBe('INVITED');
 
-      const invitation = await harness.prisma.companyInvitation.create({
-        data: {
-          companyId: company.id,
-          email: ownerEmail,
-          tokenHash: 'placeholder',
-          expiresAt: new Date(Date.now() + 86_400_000),
-          companyUserId: owner.companyUserId,
-        },
+      // Provisioning itself issued the invitation, pointing at that membership.
+      // Nothing is inserted by hand here: this is the path an operator has.
+      const invitation = await harness.prisma.companyInvitation.findUniqueOrThrow({
+        where: { id: owner.invitation.id },
       });
+      expect(invitation).toMatchObject({
+        email: ownerEmail,
+        companyUserId: owner.companyUserId,
+        acceptedAt: null,
+      });
+      await preview(owner.invitation.token).expect(200);
 
-      // Rotate through the API so the token is generated the real way.
       const ownerRow = await harness.prisma.companyUser.findFirstOrThrow({
         where: { companyId: company.id, isOwner: true },
       });
       expect(ownerRow.id).toBe(owner.companyUserId);
 
+      // "Resend" works for an operator too, and kills the first link.
       const rotatedToken = await rotateAsPlatformOperator(invitation.id, company.id);
+      await preview(owner.invitation.token).expect(404);
 
       const res = await accept({
         token: rotatedToken,
@@ -870,6 +979,242 @@ describe('invitations', () => {
         where: { companyId: company.id, userAccountId: owner.userAccountId },
       });
       expect(count).toBe(1);
+    });
+  });
+
+  // ===========================================================================
+  // Delivery: the link goes to the invited mailbox, not to its creator
+  // ===========================================================================
+
+  describe('delivery in production', () => {
+    /** Capture what would be emailed, and report it delivered. */
+    const captureMail = () => {
+      const sent: Array<{ to: string; link: string }> = [];
+      jest
+        .spyOn(harness.app.get(MailerService), 'sendInvitation')
+        .mockImplementation(async (mail) => {
+          sent.push({ to: mail.to, link: mail.link });
+          return true;
+        });
+      return sent;
+    };
+    /** Everything else about the app stays as it is; only "is this production". */
+    const asProduction = () => {
+      const config = harness.app.get(AppConfig);
+      const real = config.app;
+      jest.spyOn(config, 'app', 'get').mockReturnValue({ ...real, isProduction: true });
+    };
+    const tokenIn = (link: string) => new URL(link).searchParams.get('token')!;
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('never returns the token or the link to whoever created the invitation', async () => {
+      asProduction();
+      const sent = captureMail();
+      const to = email();
+      const res = await invite({ email: to, roleKeys: [SYSTEM_ROLES.RECEPTIONIST] }).expect(201);
+
+      expect(res.body.data.delivery).toBe('EMAILED');
+      expect(res.body.data.token).toBeUndefined();
+      expect(res.body.data.acceptUrl).toBeUndefined();
+      // Not under another name either.
+      expect(JSON.stringify(res.body)).not.toContain(tokenIn(sent[0]!.link));
+
+      // It went to the invited address, and that link is the working one.
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.to).toBe(to);
+      const ok = await preview(tokenIn(sent[0]!.link)).expect(200);
+      expect(ok.body.data.email).toBe(to);
+    });
+
+    it('emails a rotated link to the address on the invitation, and returns none', async () => {
+      const to = email();
+      const created = await invite({ email: to, roleKeys: [SYSTEM_ROLES.RECEPTIONIST] }).expect(201);
+      const oldToken = created.body.data.token as string;
+
+      asProduction();
+      const sent = captureMail();
+      const rotated = await request(http)
+        .post(`/api/v1/members/invitations/${created.body.data.id}/rotate`)
+        .set('Authorization', `Bearer ${ownerA}`)
+        // A caller cannot redirect it: the body has no address field at all.
+        .send({})
+        .expect(200);
+
+      expect(rotated.body.data.token).toBeUndefined();
+      expect(rotated.body.data.acceptUrl).toBeUndefined();
+      expect(sent.map((m) => m.to)).toEqual([to]);
+      await preview(oldToken).expect(404);
+      await preview(tokenIn(sent[0]!.link)).expect(200);
+    });
+
+    it('ignores an address smuggled into a rotate request', async () => {
+      const to = email();
+      const created = await invite({ email: to, roleKeys: [SYSTEM_ROLES.RECEPTIONIST] }).expect(201);
+      asProduction();
+      const sent = captureMail();
+      await request(http)
+        .post(`/api/v1/members/invitations/${created.body.data.id}/rotate`)
+        .set('Authorization', `Bearer ${ownerA}`)
+        .send({ email: 'attacker@example.com', to: 'attacker@example.com' });
+      // Whatever the API made of that body, nothing went anywhere else.
+      expect(sent.every((m) => m.to === to)).toBe(true);
+      const row = await harness.prisma.companyInvitation.findUniqueOrThrow({
+        where: { id: created.body.data.id },
+      });
+      expect(row.email).toBe(to);
+    });
+
+    it('says NOT_SENT, still without a link, when the provider did not take it', async () => {
+      asProduction();
+      jest.spyOn(harness.app.get(MailerService), 'sendInvitation').mockResolvedValue(false);
+      const res = await invite({ email: email(), roleKeys: [SYSTEM_ROLES.RECEPTIONIST] }).expect(201);
+      expect(res.body.data.delivery).toBe('NOT_SENT');
+      expect(res.body.data.token).toBeUndefined();
+      expect(res.body.data.acceptUrl).toBeUndefined();
+    });
+
+    it('gives a provisioning operator no link to the owner’s account either', async () => {
+      asProduction();
+      const sent = captureMail();
+      const ownerEmail = email();
+      const res = await request(http)
+        .post('/api/v1/platform/companies')
+        .set('Authorization', `Bearer ${provisionerToken}`)
+        .send({
+          slug: `inv-prod-${Date.now()}-${unique++}`,
+          legalName: 'Prod Co LLC',
+          displayName: 'Prod Co',
+          defaultTimezoneName: 'UTC',
+          currencyCode: 'MNT',
+          owner: { email: ownerEmail, fullName: 'Owner Person' },
+        })
+        .expect(201);
+
+      const invitation = res.body.data.owner.invitation;
+      expect(invitation.id).toEqual(expect.any(String));
+      expect(invitation.delivery).toBe('EMAILED');
+      expect(invitation.token).toBeUndefined();
+      expect(invitation.acceptUrl).toBeUndefined();
+      expect(sent.map((m) => m.to)).toEqual([ownerEmail]);
+
+      // The owner, and only the owner, can finish setting the account up.
+      await accept({
+        token: tokenIn(sent[0]!.link),
+        fullName: 'Owner Person',
+        password: 'a-perfectly-fine-password',
+      }).expect(200);
+    });
+
+    it('gives the token back outside production, where there may be no mailbox', async () => {
+      const sent = captureMail();
+      const to = email();
+      const res = await invite({ email: to, roleKeys: [SYSTEM_ROLES.RECEPTIONIST] }).expect(201);
+      expect(res.body.data.token).toEqual(expect.any(String));
+      // And it is still emailed.
+      expect(sent.map((m) => m.to)).toEqual([to]);
+    });
+  });
+
+  // ===========================================================================
+  // An invitation does not outlive the authority that issued it
+  // ===========================================================================
+
+  describe('revalidation at acceptance', () => {
+    const roleId = async (key: string) =>
+      (
+        await harness.prisma.companyRole.findFirstOrThrow({
+          where: { companyId: world.companyA.id, key },
+          select: { id: true },
+        })
+      ).id;
+
+    /** A non-owner member of company A holding ADMIN, and their token. */
+    async function adminInviter() {
+      const account = await createExistingUser();
+      const membership = await harness.prisma.companyUser.create({
+        data: {
+          companyId: world.companyA.id,
+          userAccountId: account.id,
+          status: 'ACTIVE',
+          joinedAt: new Date(),
+        },
+      });
+      await harness.prisma.companyUserRole.create({
+        data: {
+          companyId: world.companyA.id,
+          companyUserId: membership.id,
+          roleId: await roleId(SYSTEM_ROLES.ADMIN),
+        },
+      });
+      const token = await harness.staffTokenForCompany(account.email, world.companyA.id);
+      return { account, membership, token };
+    }
+    const newcomer = (token: string) =>
+      accept({ token, fullName: 'New Person', password: 'a-perfectly-fine-password' });
+
+    it('dies when its issuer is demoted below what it grants', async () => {
+      const inviter = await adminInviter();
+      const created = await invite(
+        { email: email(), roleKeys: [SYSTEM_ROLES.RECEPTIONIST] },
+        inviter.token,
+      ).expect(201);
+
+      // Demoted to a role that cannot do what a receptionist can.
+      await harness.prisma.companyUserRole.updateMany({
+        where: { companyId: world.companyA.id, companyUserId: inviter.membership.id },
+        data: { roleId: await roleId(SYSTEM_ROLES.EMPLOYEE) },
+      });
+
+      const res = await newcomer(created.body.data.token).expect(404);
+      expect(res.body.error.code).toBe('INVITATION_NOT_FOUND');
+      // Nothing was consumed and nobody joined.
+      const row = await harness.prisma.companyInvitation.findUniqueOrThrow({
+        where: { id: created.body.data.id },
+      });
+      expect(row.acceptedAt).toBeNull();
+      expect(row.companyUserId).toBeNull();
+    });
+
+    it('dies when its issuer is removed from the company', async () => {
+      const inviter = await adminInviter();
+      const created = await invite(
+        { email: email(), roleKeys: [SYSTEM_ROLES.RECEPTIONIST] },
+        inviter.token,
+      ).expect(201);
+
+      await harness.prisma.companyUser.update({
+        where: { id: inviter.membership.id },
+        data: { deletedAt: new Date(), status: 'DISABLED' },
+      });
+      await newcomer(created.body.data.token).expect(404);
+    });
+
+    it('dies when a role on it has been deleted', async () => {
+      const role = await harness.prisma.companyRole.create({
+        data: {
+          companyId: world.companyA.id,
+          key: `TEMP_${Date.now()}_${unique++}`,
+          name: 'Temporary',
+        },
+      });
+      const created = await invite({ email: email(), roleKeys: [role.key] }).expect(201);
+      await harness.prisma.companyRole.update({
+        where: { id: role.id },
+        data: { deletedAt: new Date() },
+      });
+      await newcomer(created.body.data.token).expect(404);
+    });
+
+    it('still works when the issuer kept their authority', async () => {
+      const inviter = await adminInviter();
+      const created = await invite(
+        { email: email(), roleKeys: [SYSTEM_ROLES.RECEPTIONIST] },
+        inviter.token,
+      ).expect(201);
+      await newcomer(created.body.data.token).expect(200);
+      // Single use: the same link is dead a moment later.
+      await newcomer(created.body.data.token).expect(404);
     });
   });
 

@@ -63,6 +63,16 @@ services:
   api:
     image: ${REGISTRY:-undarga}/api:${TAG}
     env_file: ../../.env.production
+    # The API serves requests as app_tenant and app_platform and never needs
+    # the schema OWNER. One env file feeds both services, so the owner's
+    # connection string and the role passwords the migrate step uses are
+    # blanked here: a compromised API process must not hold credentials that
+    # can drop policies, alter tables or rewrite the audit log's triggers.
+    environment:
+      MIGRATION_DATABASE_URL: ""
+      DIRECT_DATABASE_URL: ""
+      APP_TENANT_PASSWORD: ""
+      APP_PLATFORM_PASSWORD: ""
     restart: unless-stopped
     depends_on:
       migrate:

@@ -242,6 +242,30 @@ describe('AvailabilityService', () => {
     expect(twoPm.employeeIds).toEqual(['emp-b']);
     expect(tenAm.employeeIds).toEqual(['emp-a', 'emp-b']);
   });
+
+  it('keeps the usual break on a day with one-off hours', async () => {
+    const day = makeDay({
+      employeeIds: ['emp-a'],
+      schedules: [
+        { ...makeSchedule('emp-a'), breaks: [{ startsAt: time('12:00'), endsAt: time('13:00') }] },
+      ],
+      // Just for this date: 10:00–15:00 instead of 09:00–17:00.
+      exceptions: [
+        { employeeId: 'emp-a', isWorking: true, startsAt: time('10:00'), endsAt: time('15:00') },
+      ],
+    });
+    const { service } = createService({
+      loadBranch: jest.fn().mockResolvedValue(makeBranch()),
+      loadService: jest.fn().mockResolvedValue(makeService({ requiresEmployee: true })),
+      loadDay: jest.fn().mockResolvedValue(day),
+    });
+
+    const starts = (await service.getDay(query())).slots
+      .filter((s) => s.employeeIds.length > 0)
+      .map((s) => s.startAt.slice(11, 16));
+    // The one-off hours, minus lunch: an hour's service fits 10–12 and 13–15.
+    expect(starts).toEqual(['10:00', '10:30', '11:00', '13:00', '13:30', '14:00']);
+  });
 });
 
 function makeSchedule(employeeId: string): ResolvedDay['schedules'][number] {

@@ -61,8 +61,9 @@ export const booking: Record<string, string> = {
     'Энэ сонголт онлайнаар боломжгүй болсон. Дахин эхэлнэ үү.',
   'Too many attempts. Please wait a minute and try again.':
     'Хэт олон оролдлого. Нэг минут хүлээгээд дахин оролдоно уу.',
-  'We couldn’t reach the booking service. Check your connection — you have not been booked.':
-    'Захиалгын үйлчилгээнд холбогдож чадсангүй. Холболтоо шалгана уу — захиалга хийгдээгүй.',
+  'We couldn’t reach the booking service, so we can’t tell whether your booking went through. Check your connection and confirm again — you will not be booked twice.':
+    'Захиалгын үйлчилгээнд холбогдож чадсангүй, тиймээс захиалга хийгдсэн эсэх нь тодорхойгүй байна. Холболтоо шалгаад дахин баталгаажуулна уу — захиалга давхардахгүй.',
+  'Booking not confirmed': 'Захиалга баталгаажаагүй',
   'Your booking': 'Таны захиалга',
   '· times shown in': '· цагийн бүс:',
   'Another date': 'Өөр өдөр',

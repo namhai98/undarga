@@ -11,7 +11,7 @@
     "test": "echo 'config package: no tests' && exit 0",
     "clean": "echo 'config package: nothing to clean' && exit 0"
   },
-  "dependencies": {
+  "devDependencies": {
     "@eslint/js": "9.39.5",
     "eslint-config-prettier": "9.1.0",
     "globals": "15.14.0",

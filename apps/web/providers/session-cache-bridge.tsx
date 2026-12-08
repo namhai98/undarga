@@ -32,7 +32,14 @@ import { tokenStore } from '@/services/token-store';
  * loading, so wiping here would remove its in-flight queries out from under the
  * mounted components and leave them pending forever.
  */
-const SESSION_INDEPENDENT: ReadonlySet<unknown> = new Set(['public-booking']);
+const SESSION_INDEPENDENT: ReadonlySet<unknown> = new Set([
+  'public-booking',
+  // An invitation is previewed by someone who has no session yet, and the
+  // customer portal has its own (it clears its own keys on sign-in and out).
+  // Both are on screen when the staff bootstrap refresh 401s.
+  'invitation-preview',
+  'customer-portal',
+]);
 
 export function SessionCacheBridge({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();

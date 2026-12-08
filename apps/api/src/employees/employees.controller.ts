@@ -12,7 +12,7 @@ import {
 } from '@nestjs/common';
 import { ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
-import { RequirePermission } from '../authz/decorators/authz.decorators';
+import { RequireAllPermissions, RequirePermission } from '../authz/decorators/authz.decorators';
 import { COMPANY_PERMISSIONS } from '../authz/permissions';
 import { ZodValidationPipe } from '../common/pipes';
 import { AllowPlatformAccess, RequiresWrite } from '../tenancy/decorators/tenant.decorators';
@@ -313,7 +313,7 @@ export class EmployeesController {
   // ---------------------------------------------------------------------------
 
   @Post(':employeeId/account')
-  @RequirePermission(COMPANY_PERMISSIONS.EMPLOYEE_WRITE)
+  @RequireAllPermissions(COMPANY_PERMISSIONS.EMPLOYEE_WRITE, COMPANY_PERMISSIONS.MEMBER_INVITE)
   @RequiresWrite()
   @ApiOperation({
     summary: 'Give this employee a login',

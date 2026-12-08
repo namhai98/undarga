@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, type PaymentMethod } from '@prisma/client';
 import { RequestContextService } from '../tenancy/context/request-context.service';
 import { TenantPrismaService, type TenantTx } from '../database/tenant-prisma.service';
 import {
@@ -277,7 +277,15 @@ export class AnalyticsService {
     });
   }
 
-  /** Revenue by day, net of refunds. `report:revenue:read`. */
+  /**
+   * Revenue by day, net of refunds. `report:revenue:read`.
+   *
+   * Money is counted on the day it moved: a payment on the day it was taken, a
+   * refund on the day it was given back. Reading refunds off the payment row
+   * instead would rewrite a day that has already been closed whenever one of
+   * its payments is refunded later, and show nothing on the day the cash
+   * actually left the till.
+   */
   async revenueByDate(query: ReportQueryDto) {
     return this.appointments.transaction(async (tx, companyId) => {
       const scope = await this.scopes.resolve(tx, companyId, query);
@@ -285,17 +293,35 @@ export class AnalyticsService {
       const rows = await tx.$queryRaw<
         Array<{ day: string; collected: bigint; refunded: bigint; payments: bigint }>
       >`
-        SELECT to_char((p.created_at AT TIME ZONE ${scope.timezone})::date, 'YYYY-MM-DD') AS day,
-               COALESCE(SUM(p.amount_minor), 0)::bigint     AS collected,
-               COALESCE(SUM(p.refunded_minor), 0)::bigint   AS refunded,
-               COUNT(*)::bigint                             AS payments
-          FROM payment p
-         WHERE p.company_id = ${companyId}::uuid
-           AND p.status = 'SUCCEEDED'
-           AND p.created_at >= ${scope.start}
-           AND p.created_at <  ${scope.end}
-           ${paymentBranch(scope)}
-         GROUP BY 1
+        WITH taken AS (
+          SELECT (p.created_at AT TIME ZONE ${scope.timezone})::date AS day,
+                 SUM(p.amount_minor)::bigint                         AS collected,
+                 COUNT(*)::bigint                                    AS payments
+            FROM payment p
+           WHERE p.company_id = ${companyId}::uuid
+             AND p.status = 'SUCCEEDED'
+             AND p.created_at >= ${scope.start}
+             AND p.created_at <  ${scope.end}
+             ${paymentBranch(scope)}
+           GROUP BY 1
+        ), returned AS (
+          SELECT (r.processed_at AT TIME ZONE ${scope.timezone})::date AS day,
+                 SUM(r.amount_minor)::bigint                           AS refunded
+            FROM refund r
+            JOIN payment p ON p.id = r.payment_id AND p.company_id = r.company_id
+           WHERE r.company_id = ${companyId}::uuid
+             AND r.status = 'SUCCEEDED'
+             AND r.processed_at >= ${scope.start}
+             AND r.processed_at <  ${scope.end}
+             ${paymentBranch(scope)}
+           GROUP BY 1
+        )
+        SELECT to_char(COALESCE(t.day, x.day), 'YYYY-MM-DD') AS day,
+               COALESCE(t.collected, 0)::bigint              AS collected,
+               COALESCE(x.refunded, 0)::bigint               AS refunded,
+               COALESCE(t.payments, 0)::bigint               AS payments
+          FROM taken t
+          FULL JOIN returned x ON x.day = t.day
          ORDER BY 1
       `;
 
@@ -333,25 +359,57 @@ export class AnalyticsService {
           ...(scope.branchIds === null ? {} : { branchId: { in: scope.branchIds } }),
         },
         _count: { _all: true },
-        _sum: { amountMinor: true, refundedMinor: true, feeMinor: true },
+        _sum: { amountMinor: true, feeMinor: true },
       });
+
+      // Refunds given back in the window, by the method of the payment they
+      // reverse — whenever that payment was taken (see revenueByDate).
+      const returned = await tx.$queryRaw<Array<{ method: PaymentMethod; refunded: bigint }>>`
+        SELECT p.method::text AS method, SUM(r.amount_minor)::bigint AS refunded
+          FROM refund r
+          JOIN payment p ON p.id = r.payment_id AND p.company_id = r.company_id
+         WHERE r.company_id = ${companyId}::uuid
+           AND r.status = 'SUCCEEDED'
+           AND r.processed_at >= ${scope.start}
+           AND r.processed_at <  ${scope.end}
+           ${paymentBranch(scope)}
+         GROUP BY 1
+      `;
+      const refundedBy = new Map(returned.map((r) => [r.method, r.refunded]));
+
+      const items = rows.map((row) => {
+        const collected = row._sum.amountMinor ?? 0n;
+        const refunded = refundedBy.get(row.method) ?? 0n;
+        refundedBy.delete(row.method);
+        return {
+          method: row.method,
+          count: row._count._all,
+          collected,
+          refunded,
+          fees: row._sum.feeMinor ?? 0n,
+        };
+      });
+      // A method with refunds in the window but no payments still has a line.
+      for (const [method, refunded] of refundedBy) {
+        items.push({ method, count: 0, collected: 0n, refunded, fees: 0n });
+      }
 
       return {
         from: scope.fromDate,
         to: scope.toDate,
         timezone: scope.timezone,
-        items: rows.map((row) => ({
-          method: row.method,
-          count: row._count._all,
-          collectedMinor: (row._sum.amountMinor ?? 0n).toString(),
-          refundedMinor: (row._sum.refundedMinor ?? 0n).toString(),
-          feesMinor: (row._sum.feeMinor ?? 0n).toString(),
-          netMinor: ((row._sum.amountMinor ?? 0n) - (row._sum.refundedMinor ?? 0n)).toString(),
+        items: items.map((item) => ({
+          method: item.method,
+          count: item.count,
+          collectedMinor: item.collected.toString(),
+          refundedMinor: item.refunded.toString(),
+          feesMinor: item.fees.toString(),
+          netMinor: (item.collected - item.refunded).toString(),
         })),
         totals: {
-          collectedMinor: rows.reduce((s, r) => s + (r._sum.amountMinor ?? 0n), 0n).toString(),
-          refundedMinor: rows.reduce((s, r) => s + (r._sum.refundedMinor ?? 0n), 0n).toString(),
-          feesMinor: rows.reduce((s, r) => s + (r._sum.feeMinor ?? 0n), 0n).toString(),
+          collectedMinor: items.reduce((s, i) => s + i.collected, 0n).toString(),
+          refundedMinor: items.reduce((s, i) => s + i.refunded, 0n).toString(),
+          feesMinor: items.reduce((s, i) => s + i.fees, 0n).toString(),
         },
       };
     });
@@ -367,11 +425,21 @@ export class AnalyticsService {
     end: Date,
   ) {
     const branch = branchIds === null ? {} : { branchId: { in: branchIds } };
-    const [payments, owed] = await Promise.all([
+    const [payments, refunds, owed] = await Promise.all([
       tx.payment.aggregate({
         where: { companyId, ...branch, status: 'SUCCEEDED', createdAt: { gte: start, lt: end } },
-        _sum: { amountMinor: true, refundedMinor: true },
+        _sum: { amountMinor: true },
         _count: { _all: true },
+      }),
+      // Refunds made today, whatever day the payment was taken.
+      tx.refund.aggregate({
+        where: {
+          companyId,
+          status: 'SUCCEEDED',
+          processedAt: { gte: start, lt: end },
+          ...(branchIds === null ? {} : { payment: { branchId: { in: branchIds } } }),
+        },
+        _sum: { amountMinor: true },
       }),
       // Booked but not collected. Excludes cancellations, which are not owed.
       tx.appointment.aggregate({
@@ -386,7 +454,7 @@ export class AnalyticsService {
       }),
     ]);
     const collected = payments._sum.amountMinor ?? 0n;
-    const refunded = payments._sum.refundedMinor ?? 0n;
+    const refunded = refunds._sum.amountMinor ?? 0n;
     const owedTotal = owed._sum.totalMinor ?? 0n;
     const owedPaid = owed._sum.paidMinor ?? 0n;
     return {

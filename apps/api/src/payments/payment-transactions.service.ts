@@ -98,6 +98,9 @@ export interface ApplyResult {
  *
  * Provider calls never happen inside a database transaction.
  */
+/** How long an unconfirmed subscription refund is left alone before the provider is asked again. */
+const UNCONFIRMED_REFUND_RECHECK_MS = 2 * 60_000;
+
 @Injectable()
 export class PaymentTransactionsService {
   private readonly logger = new Logger(PaymentTransactionsService.name);
@@ -729,6 +732,7 @@ export class PaymentTransactionsService {
       amountMinor: input.amountMinor,
       reason: input.reason,
       destination: 'ORIGINAL_METHOD',
+      idempotencyKey: input.idempotencyKey,
     });
     return toView(await this.findRow(companyId, transactionId));
   }
@@ -743,6 +747,10 @@ export class PaymentTransactionsService {
    * both refund; a failed provider call releases it.
    */
   async refundSubscription(companyId: string, transactionId: string, reason: string) {
+    // A reservation left by an attempt the provider never answered is settled
+    // or released first, from what the provider says now.
+    await this.resolveUnconfirmedSubscriptionRefund(companyId, transactionId);
+
     const reserved = await this.db.runInCompany(companyId, async (tx) => {
       await tx.paymentTransaction.updateMany({
         where: { id: transactionId, companyId },
@@ -771,7 +779,12 @@ export class PaymentTransactionsService {
 
     const { row } = reserved;
     const provider = this.gateway.byName(row.provider);
-    let outcome: { status: 'SUCCEEDED' | 'PENDING' | 'FAILED'; failureReason?: string | null };
+    let outcome: {
+      status: 'SUCCEEDED' | 'PENDING' | 'FAILED';
+      failureReason?: string | null;
+      /** No answer, and the provider could not say afterwards either. */
+      unknown?: boolean;
+    };
     if (!provider) {
       outcome = {
         status: 'FAILED',
@@ -790,24 +803,40 @@ export class PaymentTransactionsService {
           reason,
         });
       } catch {
-        outcome = { status: 'FAILED', failureReason: 'The provider could not be reached.' };
+        // No answer is not a decline: the money may have gone back. Read the
+        // state rather than guess, and if that fails too, keep the amount
+        // reserved so nobody refunds it a second time.
+        try {
+          if (!row.providerTransactionId) throw new Error('nothing to read back');
+          const state = await provider.getPayment(row.providerTransactionId);
+          outcome =
+            state.status === 'REFUNDED'
+              ? { status: 'SUCCEEDED' }
+              : { status: 'PENDING', unknown: true };
+        } catch {
+          outcome = { status: 'PENDING', unknown: true };
+        }
       }
     }
 
-    await this.db.runInCompany(companyId, (tx) =>
-      tx.paymentTransaction.updateMany({
-        where: { id: row.id, companyId },
-        data:
-          outcome.status === 'FAILED'
-            ? { refundedMinor: 0n }
-            : { status: 'REFUNDED', refundedAt: new Date() },
-      }),
-    );
+    if (!outcome.unknown) {
+      await this.db.runInCompany(companyId, (tx) =>
+        tx.paymentTransaction.updateMany({
+          where: { id: row.id, companyId },
+          data:
+            outcome.status === 'FAILED'
+              ? { refundedMinor: 0n }
+              : { status: 'REFUNDED', refundedAt: new Date() },
+        }),
+      );
+    }
     await this.audit.recordForCompany(companyId, {
       action:
         outcome.status === 'FAILED'
           ? 'subscription.refund_failed'
-          : 'subscription.payment_refunded',
+          : outcome.unknown
+            ? 'subscription.refund_unconfirmed'
+            : 'subscription.payment_refunded',
       resourceType: 'payment_transaction',
       resourceId: row.id,
       after: { amountMinor: row.amountMinor.toString(), outcome: outcome.status },
@@ -817,8 +846,57 @@ export class PaymentTransactionsService {
     if (outcome.status === 'FAILED') {
       throw new PaymentProviderError(outcome.failureReason ?? 'The provider declined the refund.');
     }
+    if (outcome.unknown) {
+      throw new PaymentProviderError(
+        'The provider did not confirm the refund. The amount is held; check again in a few ' +
+          'minutes before refunding it any other way.',
+      );
+    }
     return this.db.runInCompany(companyId, async (tx) =>
       toView(await tx.paymentTransaction.findFirstOrThrow({ where: { id: row.id, companyId } })),
+    );
+  }
+
+  /**
+   * A subscription payment whose refund was reserved but never confirmed:
+   * still SUCCEEDED, with the amount held. Asked again after a pause, the
+   * provider's own record decides — REFUNDED settles it, still-paid releases
+   * the hold so the refund can be tried again. An unreachable provider changes
+   * nothing.
+   */
+  private async resolveUnconfirmedSubscriptionRefund(companyId: string, transactionId: string) {
+    const row = await this.db.runInCompany(companyId, (tx) =>
+      tx.paymentTransaction.findFirst({ where: { id: transactionId, companyId } }),
+    );
+    if (
+      !row ||
+      row.kind !== 'SUBSCRIPTION_INVOICE' ||
+      row.status !== 'SUCCEEDED' ||
+      row.refundedMinor === 0n ||
+      // Too recent to tell apart from a refund another operator has in flight.
+      (row.lastCheckedAt && Date.now() - row.lastCheckedAt.getTime() < UNCONFIRMED_REFUND_RECHECK_MS)
+    ) {
+      return;
+    }
+    const provider = this.gateway.byName(row.provider);
+    if (!provider || !row.providerTransactionId) return;
+
+    let state: Awaited<ReturnType<typeof provider.getPayment>>;
+    try {
+      state = await provider.getPayment(row.providerTransactionId);
+    } catch {
+      return;
+    }
+    if (state.status !== 'REFUNDED' && state.status !== 'SUCCEEDED') return;
+
+    await this.db.runInCompany(companyId, (tx) =>
+      tx.paymentTransaction.updateMany({
+        where: { id: row.id, companyId, status: 'SUCCEEDED', refundedMinor: row.refundedMinor },
+        data:
+          state.status === 'REFUNDED'
+            ? { status: 'REFUNDED', refundedAt: new Date() }
+            : { refundedMinor: 0n },
+      }),
     );
   }
 

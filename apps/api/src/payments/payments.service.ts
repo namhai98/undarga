@@ -26,6 +26,7 @@ import {
 import { PaymentGateway } from './gateway/payment-gateway';
 import { PaymentProviderRegistry } from './providers/provider.registry';
 import type { CreatePaymentDto, PaymentQueryDto, RefundPaymentDto } from './dto/payment.dto';
+import { addDays, parsePlainDate, startOfLocalDay } from '../common/time/zoned-time';
 
 interface PaymentRow {
   id: string;
@@ -117,6 +118,12 @@ const CLEARING_ACCOUNT: Record<PaymentMethod, LedgerAccount> = {
  * it is wrong forever with nothing to compare against. A sum can be recomputed
  * from the payments table at any time and is self-healing.
  */
+/**
+ * How long a refund the provider never confirmed stays reserved before a
+ * payment the provider still reports as paid is taken to mean it did not happen.
+ */
+const UNCONFIRMED_REFUND_RELEASE_MS = 15 * 60_000;
+
 @Injectable()
 export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
@@ -209,7 +216,11 @@ export class PaymentsService {
 
   async list(query: PaymentQueryDto) {
     return this.payments.transaction(async (tx, companyId) => {
-      const where = buildPaymentWhere(companyId, query);
+      const company = await tx.company.findFirstOrThrow({
+        where: { id: companyId },
+        select: { defaultTimezoneName: true },
+      });
+      const where = buildPaymentWhere(companyId, query, company.defaultTimezoneName);
 
       const [rows, total, totals] = await Promise.all([
         tx.payment.findMany({
@@ -536,13 +547,24 @@ export class PaymentsService {
       // remaining amount and both succeed.
       const locked = await this.lockPayment(tx, companyId, paymentId);
 
+      // A retry of a request that already went through: answer it, do nothing.
+      // Checked under the lock, so the first attempt has either committed or
+      // not started.
+      if (await this.findRefundByKey(tx, companyId, locked.id, input.idempotencyKey)) return null;
+
       if (locked.status !== 'SUCCEEDED') {
         throw new ValidationFailedError({
           paymentId: 'Only a settled payment can be refunded.',
         });
       }
 
-      const remaining = locked.amountMinor - locked.refundedMinor;
+      // A gateway refund still in flight has already claimed its share.
+      const inFlight = await tx.refund.aggregate({
+        where: { companyId, paymentId: locked.id, status: 'PENDING' },
+        _sum: { amountMinor: true },
+      });
+      const remaining =
+        locked.amountMinor - locked.refundedMinor - (inFlight._sum.amountMinor ?? 0n);
       const amount = input.amountMinor ? BigInt(input.amountMinor) : remaining;
 
       if (amount <= 0n) {
@@ -592,6 +614,7 @@ export class PaymentsService {
           destination,
           status: 'SUCCEEDED',
           reason: input.reason,
+          idempotencyKey: input.idempotencyKey ?? null,
           issuedGiftCardId,
           requestedByType: actor.type,
           requestedById: actor.id,
@@ -621,6 +644,8 @@ export class PaymentsService {
 
       return { refund, payment: locked };
     });
+
+    if (!result) return this.findById(paymentId);
 
     await this.audit.record({
       action: 'payment.refunded',
@@ -659,8 +684,17 @@ export class PaymentsService {
   private async refundThroughGateway(paymentId: string, input: RefundPaymentDto) {
     const actor = this.actor();
 
+    // A refund left in flight by an earlier attempt (the provider did not
+    // answer) is settled or released first, so this request is judged against
+    // what actually happened.
+    await this.reconcilePendingRefunds(paymentId);
+
     const pending = await this.payments.transaction(async (tx, companyId) => {
       const locked = await this.lockPayment(tx, companyId, paymentId);
+
+      const replay = await this.findRefundByKey(tx, companyId, locked.id, input.idempotencyKey);
+      if (replay) return { replay };
+
       if (locked.status !== 'SUCCEEDED') {
         throw new ValidationFailedError({ paymentId: 'Only a settled payment can be refunded.' });
       }
@@ -717,6 +751,7 @@ export class PaymentsService {
           destination: 'ORIGINAL_METHOD',
           status: 'PENDING',
           reason: input.reason,
+          idempotencyKey: input.idempotencyKey ?? null,
           requestedByType: actor.type,
           requestedById: actor.id,
         },
@@ -724,6 +759,7 @@ export class PaymentsService {
       });
 
       return {
+        replay: null,
         refundId: refund.id,
         provider,
         amount,
@@ -736,10 +772,21 @@ export class PaymentsService {
       };
     });
 
+    if (pending.replay) {
+      // The same request again. A declined attempt stays declined — retrying
+      // it needs a new key — and anything else is reported as it stands.
+      if (pending.replay.status === 'FAILED') {
+        throw new PaymentProviderError('The provider declined the refund. Nothing was refunded.');
+      }
+      return this.findById(paymentId);
+    }
+
     let outcome: {
       status: 'SUCCEEDED' | 'PENDING' | 'FAILED';
       providerRefundId?: string | null;
       failureReason?: string | null;
+      /** No answer from the provider: the refund may or may not have happened. */
+      unknown?: boolean;
     };
     try {
       outcome = await pending.provider.refundPayment({
@@ -753,7 +800,10 @@ export class PaymentsService {
         reason: input.reason,
       });
     } catch {
-      outcome = { status: 'FAILED', failureReason: 'The provider could not be reached.' };
+      // A timeout or a dropped connection is not a decline. Booking it as one
+      // would say no money moved when the provider may well have paid it out,
+      // and the desk would then refund a second time. It stays in flight.
+      outcome = { status: 'PENDING', unknown: true };
     }
 
     await this.payments.transaction(async (tx, companyId) => {
@@ -761,64 +811,51 @@ export class PaymentsService {
 
       if (outcome.status === 'FAILED') {
         await tx.refund.updateMany({
-          where: { id: pending.refundId, companyId },
+          where: { id: pending.refundId, companyId, status: 'PENDING' },
           data: { status: 'FAILED', processedAt: new Date() },
         });
         return;
       }
 
       if (outcome.status === 'PENDING') {
-        // The provider accepted it but settles later; the refund stays PENDING
-        // (and counts as in flight) until reconciled.
+        // Accepted but settling later, or no answer at all; either way the
+        // refund stays PENDING (and counts as in flight) until reconciled.
         await tx.refund.updateMany({
-          where: { id: pending.refundId, companyId },
+          where: { id: pending.refundId, companyId, status: 'PENDING' },
           data: { providerRefundId: outcome.providerRefundId ?? null },
         });
         return;
       }
 
-      const now = new Date();
-      await tx.refund.updateMany({
-        where: { id: pending.refundId, companyId },
-        data: {
-          status: 'SUCCEEDED',
-          providerRefundId: outcome.providerRefundId ?? null,
-          processedAt: now,
-        },
-      });
-      const refundedMinor = locked.refundedMinor + pending.amount;
-      await tx.payment.updateMany({ where: { id: locked.id, companyId }, data: { refundedMinor } });
-      await this.postLedger(tx, companyId, {
-        paymentId: locked.id,
+      await this.settleGatewayRefund(tx, companyId, locked, {
         refundId: pending.refundId,
-        method: locked.method,
-        amountMinor: pending.amount,
-        feeMinor: 0n,
-        currencyCode: locked.currencyCode,
-        description: `Refund of ${locked.paymentNumber}`,
-        reverse: true,
+        amount: pending.amount,
+        providerRefundId: outcome.providerRefundId ?? null,
       });
-      if (locked.appointmentId)
-        await this.refreshAppointmentTotals(tx, companyId, locked.appointmentId);
-
-      if (pending.transactionId) {
-        const full = refundedMinor >= locked.amountMinor;
-        await tx.paymentTransaction.updateMany({
-          where: { id: pending.transactionId, companyId },
-          data: { refundedMinor, ...(full ? { status: 'REFUNDED', refundedAt: now } : {}) },
-        });
-      }
     });
 
+    // Ask once straight away: most "no answer" cases are a lost response to a
+    // refund that did go through.
+    let settled = outcome.status === 'SUCCEEDED';
+    if (outcome.unknown) {
+      const resolved = await this.reconcilePendingRefunds(paymentId);
+      settled = resolved.settled.includes(pending.refundId);
+    }
+
     await this.audit.record({
-      action: outcome.status === 'FAILED' ? 'payment.refund_failed' : 'payment.refunded',
+      action:
+        outcome.status === 'FAILED'
+          ? 'payment.refund_failed'
+          : outcome.unknown && !settled
+            ? 'payment.refund_unconfirmed'
+            : 'payment.refunded',
       resourceType: 'refund',
       resourceId: pending.refundId,
       after: {
         paymentId,
         amountMinor: pending.amount.toString(),
         provider: pending.provider.name,
-        outcome: outcome.status,
+        outcome: outcome.unknown && !settled ? 'UNKNOWN' : outcome.status,
         reason: input.reason,
       },
     });
@@ -828,7 +865,141 @@ export class PaymentsService {
         outcome.failureReason ?? 'The provider declined the refund. Nothing was refunded.',
       );
     }
+    if (outcome.unknown && !settled) {
+      throw new PaymentProviderError(
+        'The provider did not confirm the refund. It is held as pending and will be checked ' +
+          'again; do not refund this payment another way until it is resolved.',
+      );
+    }
     return this.findById(paymentId);
+  }
+
+  /** The refund an earlier request with this key created, if there was one. */
+  private async findRefundByKey(
+    tx: TenantTx,
+    companyId: string,
+    paymentId: string,
+    idempotencyKey: string | undefined,
+  ) {
+    if (!idempotencyKey) return null;
+    return tx.refund.findFirst({
+      where: { companyId, paymentId, idempotencyKey },
+      select: { id: true, status: true },
+    });
+  }
+
+  /** A gateway refund the provider confirmed: the books move, exactly once. */
+  private async settleGatewayRefund(
+    tx: TenantTx,
+    companyId: string,
+    locked: Awaited<ReturnType<PaymentsService['lockPayment']>>,
+    refund: { refundId: string; amount: bigint; providerRefundId: string | null },
+  ): Promise<void> {
+    const now = new Date();
+    const claimed = await tx.refund.updateMany({
+      where: { id: refund.refundId, companyId, status: 'PENDING' },
+      data: { status: 'SUCCEEDED', providerRefundId: refund.providerRefundId, processedAt: now },
+    });
+    // Already settled (or released) by a concurrent reconciliation.
+    if (claimed.count === 0) return;
+
+    const refundedMinor = locked.refundedMinor + refund.amount;
+    await tx.payment.updateMany({ where: { id: locked.id, companyId }, data: { refundedMinor } });
+    locked.refundedMinor = refundedMinor;
+    await this.postLedger(tx, companyId, {
+      paymentId: locked.id,
+      refundId: refund.refundId,
+      method: locked.method,
+      amountMinor: refund.amount,
+      feeMinor: 0n,
+      currencyCode: locked.currencyCode,
+      description: `Refund of ${locked.paymentNumber}`,
+      reverse: true,
+    });
+    if (locked.appointmentId) {
+      await this.refreshAppointmentTotals(tx, companyId, locked.appointmentId);
+    }
+
+    const transaction = await tx.paymentTransaction.findFirst({
+      where: { companyId, paymentId: locked.id },
+      select: { id: true },
+    });
+    if (transaction) {
+      const full = refundedMinor >= locked.amountMinor;
+      await tx.paymentTransaction.updateMany({
+        where: { id: transaction.id, companyId },
+        data: { refundedMinor, ...(full ? { status: 'REFUNDED', refundedAt: now } : {}) },
+      });
+    }
+  }
+
+  /**
+   * Resolve refunds left PENDING because the provider never answered.
+   *
+   * The provider is asked what state the payment is in — read back, never
+   * assumed. REFUNDED means the refund went through and the books follow. A
+   * payment the provider still shows as paid, some minutes on, means it did
+   * not; the refund is released so the money can be returned another way. In
+   * between, nothing changes and the amount stays reserved.
+   *
+   * Best effort: an unreachable provider leaves everything as it was.
+   */
+  async reconcilePendingRefunds(paymentId: string): Promise<{ settled: string[]; released: string[] }> {
+    const none = { settled: [] as string[], released: [] as string[] };
+
+    const open = await this.payments.transaction(async (tx, companyId) => {
+      const stuck = await tx.refund.count({ where: { companyId, paymentId, status: 'PENDING' } });
+      if (stuck === 0) return null;
+      const payment = await tx.payment.findFirst({
+        where: { id: paymentId, companyId },
+        select: { provider: true },
+      });
+      const transaction = await tx.paymentTransaction.findFirst({
+        where: { companyId, paymentId },
+        select: { providerTransactionId: true },
+      });
+      return { provider: payment?.provider ?? null, id: transaction?.providerTransactionId ?? null };
+    });
+    const provider = open ? this.gateway.byName(open.provider) : null;
+    if (!open?.id || !provider) return none;
+
+    let state: Awaited<ReturnType<typeof provider.getPayment>>;
+    try {
+      state = await provider.getPayment(open.id);
+    } catch {
+      return none;
+    }
+
+    return this.payments.transaction(async (tx, companyId) => {
+      const locked = await this.lockPayment(tx, companyId, paymentId);
+      const pending = await tx.refund.findMany({
+        where: { companyId, paymentId, status: 'PENDING' },
+        select: { id: true, amountMinor: true, providerRefundId: true, createdAt: true },
+        orderBy: { createdAt: 'asc' },
+      });
+      const result = { settled: [] as string[], released: [] as string[] };
+
+      for (const refund of pending) {
+        if (state.status === 'REFUNDED') {
+          await this.settleGatewayRefund(tx, companyId, locked, {
+            refundId: refund.id,
+            amount: refund.amountMinor,
+            providerRefundId: refund.providerRefundId,
+          });
+          result.settled.push(refund.id);
+        } else if (
+          state.status === 'SUCCEEDED' &&
+          Date.now() - refund.createdAt.getTime() > UNCONFIRMED_REFUND_RELEASE_MS
+        ) {
+          await tx.refund.updateMany({
+            where: { id: refund.id, companyId, status: 'PENDING' },
+            data: { status: 'FAILED', processedAt: new Date() },
+          });
+          result.released.push(refund.id);
+        }
+      }
+      return result;
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1091,15 +1262,22 @@ export class PaymentsService {
   }
 
   private async resolveCurrency(tx: TenantTx, companyId: string, requested?: string) {
-    if (!requested) {
-      const company = await tx.company.findFirstOrThrow({
-        where: { id: companyId },
-        select: { currencyCode: true },
-      });
-      return company.currencyCode;
-    }
+    const company = await tx.company.findFirstOrThrow({
+      where: { id: companyId },
+      select: { currencyCode: true },
+    });
+    if (!requested) return company.currencyCode;
+
     const currency = await tx.currency.findUnique({ where: { code: requested } });
     if (!currency) throw new ValidationFailedError({ currencyCode: 'Unknown currency.' });
+    // One currency per company. Prices, the ledger and every revenue total are
+    // in it, and those totals add minor units without converting — a payment
+    // recorded in another currency would be summed as if it were this one.
+    if (currency.code !== company.currencyCode) {
+      throw new ValidationFailedError({
+        currencyCode: `This company takes payments in ${company.currencyCode}.`,
+      });
+    }
     return currency.code;
   }
 
@@ -1150,16 +1328,20 @@ function generatePaymentNumber(): string {
   return `PAY-${day}-${suffix}`;
 }
 
-function buildPaymentWhere(companyId: string, query: PaymentQueryDto): Prisma.PaymentWhereInput {
+function buildPaymentWhere(
+  companyId: string,
+  query: PaymentQueryDto,
+  timezone: string,
+): Prisma.PaymentWhereInput {
+  // `from`/`to` are calendar days in the company's timezone, the same days the
+  // revenue reports use — so the till screen and the report agree about which
+  // payments belong to "today". (UTC days put a morning in Ulaanbaatar on the
+  // day before.)
   const createdAt: Prisma.DateTimeFilter = {};
-  if (query.from) createdAt.gte = new Date(`${query.from}T00:00:00.000Z`);
+  if (query.from) createdAt.gte = startOfLocalDay(parsePlainDate(query.from), timezone);
   // Exclusive upper bound on the following day, so "to" includes its whole day
   // rather than only its midnight.
-  if (query.to) {
-    const to = new Date(`${query.to}T00:00:00.000Z`);
-    to.setUTCDate(to.getUTCDate() + 1);
-    createdAt.lt = to;
-  }
+  if (query.to) createdAt.lt = startOfLocalDay(addDays(parsePlainDate(query.to), 1), timezone);
 
   return {
     companyId,

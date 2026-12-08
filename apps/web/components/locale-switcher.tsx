@@ -1,18 +1,22 @@
 'use client';
 
+import { useRouter } from 'next/navigation';
 import { LOCALE_COOKIE, LOCALE_NAMES, LOCALES, useLocale, type Locale, useT } from '@/lib/i18n';
 
 /**
- * Монгол / English. Stored in a cookie for a year; the page reloads so the
- * server renders the new language too.
+ * Монгол / English. Stored in a cookie for a year; the route is refreshed so
+ * the server renders the new language too — refreshed, not reloaded: a visitor
+ * halfway through a booking keeps what they have picked and typed.
  */
 export function LocaleSwitcher({ className }: { className?: string }) {
   const t = useT();
   const locale = useLocale();
+  const router = useRouter();
 
   const choose = (next: Locale) => {
     if (next === locale) return;
     saveLocale(next);
+    router.refresh();
   };
 
   return (
@@ -44,5 +48,4 @@ export function LocaleSwitcher({ className }: { className?: string }) {
 /** Outside the component: writing a cookie is a side effect, not render state. */
 function saveLocale(next: Locale) {
   document.cookie = `${LOCALE_COOKIE}=${next}; path=/; max-age=31536000; samesite=lax`;
-  window.location.reload();
 }

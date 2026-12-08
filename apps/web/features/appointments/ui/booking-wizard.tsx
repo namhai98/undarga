@@ -10,6 +10,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { PromotionCodeField } from '@/components/promotion-code-field';
+import { useAttemptKey } from '@/hooks/use-attempt-key';
 import { useCan } from '@/features/auth';
 import { useBookableServices } from '@/features/availability';
 import { useValidatePromotion } from '@/features/billing';
@@ -64,6 +65,7 @@ export function BookingWizard() {
 
   const customers = useCustomers({ search: customerSearch || undefined, limit: 10 });
   const create = useCreateAppointment();
+  const attemptKey = useAttemptKey();
   const validatePromotion = useValidatePromotion();
 
   const service = services.data?.items.find((s) => s.id === serviceId) ?? null;
@@ -93,8 +95,10 @@ export function BookingWizard() {
   const submit = async () => {
     if (!slot || !customerId) return;
     setError(null);
+    const idempotencyKey = attemptKey(`${basket}|${slot.startAt}`);
     try {
       const created = await create.mutateAsync({
+        ...(idempotencyKey ? { idempotencyKey } : {}),
         branchId,
         serviceId,
         customerId,

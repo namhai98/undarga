@@ -306,6 +306,17 @@ export class EmployeesService {
         await this.assertCodeAvailable(tx, companyId, employee.employeeCode, employeeId);
       }
 
+      // TERMINATED employees do not count toward the plan limit, so bringing
+      // one back is adding one — and must fit, or the limit could be passed by
+      // terminating, hiring, and un-terminating.
+      if (
+        employee.status !== undefined &&
+        before.status === 'TERMINATED' &&
+        employee.status !== 'TERMINATED'
+      ) {
+        await this.entitlements.assertCanAdd(tx, companyId, 'EMPLOYEE');
+      }
+
       try {
         // updateMany, not update: a where-unique matching another tenant throws
         // a P2025 whose message differs from a genuine miss, which is an

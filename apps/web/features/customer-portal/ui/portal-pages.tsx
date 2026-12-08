@@ -63,7 +63,7 @@ export function PortalOverview({ slug }: { slug: string }) {
           <Loadable
             query={upcoming}
             label={t('Loading your appointments…')}
-            error="Could not load your appointments."
+            error={t('Could not load your appointments.')}
           >
             {(data) =>
               data.items.length === 0 ? (
@@ -102,7 +102,7 @@ export function PortalOverview({ slug }: { slug: string }) {
             <Loadable
               query={cards}
               label={t('Loading gift cards…')}
-              error="Could not load your gift cards."
+              error={t('Could not load your gift cards.')}
             >
               {() =>
                 held.length === 0 ? (
@@ -131,7 +131,7 @@ export function PortalOverview({ slug }: { slug: string }) {
             <Loadable
               query={payments}
               label={t('Loading payments…')}
-              error="Could not load your payments."
+              error={t('Could not load your payments.')}
             >
               {(data) =>
                 data.items.length === 0 ? (
@@ -195,7 +195,7 @@ export function PortalAppointments({ slug }: { slug: string }) {
               setOffset(0);
             }}
           >
-            {item.label}
+            {t(item.label)}
           </Button>
         ))}
       </div>
@@ -203,11 +203,11 @@ export function PortalAppointments({ slug }: { slug: string }) {
       <Loadable
         query={list}
         label={t('Loading your appointments…')}
-        error="Could not load your appointments."
+        error={t('Could not load your appointments.')}
       >
         {(data) =>
           data.items.length === 0 ? (
-            <Empty title={tab.empty} body="">
+            <Empty title={t(tab.empty)} body="">
               {scope === 'upcoming' ? (
                 <Link href={`/book/${slug}`} className={buttonVariants({ size: 'sm' })}>
                   {t('Book an appointment')}
@@ -274,7 +274,7 @@ export function PortalProfile({ slug }: { slug: string }) {
       <Loadable
         query={profile}
         label={t('Loading your profile…')}
-        error="Could not load your profile."
+        error={t('Could not load your profile.')}
       >
         {(data) => <ProfileForm slug={slug} initial={data} />}
       </Loadable>
@@ -343,11 +343,11 @@ function ProfileForm({
           variant={message.ok ? 'default' : 'destructive'}
           role={message.ok ? 'status' : 'alert'}
         >
-          <AlertDescription>{message.text}</AlertDescription>
+          <AlertDescription>{t(message.text)}</AlertDescription>
         </Alert>
       ) : null}
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field id="firstName" label={t('First name')} error={errors.firstName}>
+        <Field id="firstName" label={t('First name')} error={errors.firstName ? t(errors.firstName) : undefined}>
           <Input
             id="firstName"
             value={firstName}
@@ -364,7 +364,7 @@ function ProfileForm({
           />
         </Field>
       </div>
-      <Field id="phone" label={t('Phone')} error={errors.phone}>
+      <Field id="phone" label={t('Phone')} error={errors.phone ? t(errors.phone) : undefined}>
         <Input
           id="phone"
           type="tel"
@@ -403,7 +403,7 @@ export function PortalGiftCards({ slug }: { slug: string }) {
       <Loadable
         query={cards}
         label={t('Loading gift cards…')}
-        error="Could not load your gift cards."
+        error={t('Could not load your gift cards.')}
       >
         {(data) =>
           data.items.length === 0 ? (
@@ -478,7 +478,7 @@ function GiftCardHistoryList({ slug, id }: { slug: string; id: string }) {
     <Loadable
       query={history}
       label={t('Loading history…')}
-      error="Could not load this card’s history."
+      error={t('Could not load this card’s history.')}
     >
       {(data) =>
         data.items.length === 0 ? (

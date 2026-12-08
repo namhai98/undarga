@@ -351,6 +351,98 @@ describe('promotions & discounts', () => {
       expect(detail.promotions[0]).toMatchObject({ code, discountMinor: '500000' });
     });
 
+    const apply = (body: Record<string, unknown>) =>
+      request(http).post(`${base()}/promotions/apply`).set(auth(ownerA)).send(body);
+
+    it('takes a second, combinable promotion off what is left — not the first one twice', async () => {
+      const first = (await createPromo({ name: 'Ten A', discountValueBps: 1000, isStackable: true })).body.data.id;
+      const second = (await createPromo({ name: 'Ten B', discountValueBps: 1000, isStackable: true })).body.data.id;
+      const appointmentId = (await book({})).body.data.id;
+
+      // 50,000.00 → 45,000.00
+      const one = await apply({ promotionId: first, appointmentId });
+      expect(one.body.data).toMatchObject({ discountMinor: '500000', totalMinor: '4500000' });
+
+      // 10% of the 45,000.00 that remains is 4,500.00 → 40,500.00.
+      // (The bug charged the first 5,000.00 again: 35,500.00.)
+      const two = await apply({ promotionId: second, appointmentId });
+      expect(two.status).toBe(200);
+
+      const row = await harness.prisma.appointment.findUniqueOrThrow({
+        where: { id: appointmentId },
+        include: { items: true },
+      });
+      expect(row.discountMinor).toBe(950_000n);
+      expect(row.totalMinor).toBe(4_050_000n);
+      // The ticket and its lines agree.
+      expect(row.items.reduce((sum, i) => sum + i.totalMinor, 0n)).toBe(row.totalMinor);
+      expect(row.subtotalMinor - row.discountMinor + row.taxMinor).toBe(row.totalMinor);
+    });
+
+    it('refuses a second promotion unless both are marked combinable', async () => {
+      const plain = (await createPromo({ name: 'Plain', discountValueBps: 1000 })).body.data.id;
+      const stackable = (await createPromo({ name: 'Stacks', discountValueBps: 1000, isStackable: true })).body.data.id;
+
+      // A non-combinable promotion already on the ticket blocks any other…
+      const a = (await book({})).body.data.id;
+      expect((await apply({ promotionId: plain, appointmentId: a })).status).toBe(200);
+      const blocked = await apply({ promotionId: stackable, appointmentId: a });
+      expect(blocked.status).toBe(400);
+      expect(JSON.stringify(blocked.body)).toContain('cannot be combined');
+
+      // …and a non-combinable one cannot be added on top of another.
+      const b = (await book({})).body.data.id;
+      expect((await apply({ promotionId: stackable, appointmentId: b })).status).toBe(200);
+      expect((await apply({ promotionId: plain, appointmentId: b })).status).toBe(400);
+
+      const row = await harness.prisma.appointment.findUniqueOrThrow({ where: { id: a } });
+      expect(row).toMatchObject({ discountMinor: 500_000n, totalMinor: 4_500_000n });
+    });
+
+    it('puts a service-targeted discount only on the lines it targets', async () => {
+      const promoId = (await createPromo({ name: 'Colour only', discountValueBps: 2000, serviceIds: [colour] })).body.data.id;
+      const booked = (await book({ serviceId: colour })).body.data;
+
+      // A second line on the same ticket for a service the promotion does not
+      // name. Written directly: the booking API takes one service per request.
+      const line = await harness.prisma.appointmentItem.findFirstOrThrow({ where: { appointmentId: booked.id } });
+      const later = (d: Date) => new Date(d.getTime() + 12 * 3_600_000);
+      const haircut = await harness.prisma.appointmentItem.create({
+        data: {
+          companyId: line.companyId,
+          appointmentId: line.appointmentId,
+          branchId: line.branchId,
+          serviceId: cut,
+          employeeId: null,
+          status: line.status,
+          sequence: 1,
+          startsAt: later(line.startsAt),
+          endsAt: later(line.endsAt),
+          durationMin: line.durationMin,
+          blocksCalendar: false,
+          unitPriceMinor: CUT,
+          totalMinor: CUT,
+          snapshot: {},
+        },
+      });
+      await harness.prisma.appointment.update({
+        where: { id: booked.id },
+        data: { subtotalMinor: 15_000_000n, totalMinor: 15_000_000n },
+      });
+
+      const res = await apply({ promotionId: promoId, appointmentId: booked.id });
+      expect(res.status).toBe(200);
+      // 20% of the colour (100,000.00) only.
+      expect(res.body.data.discountMinor).toBe('2000000');
+
+      const items = await harness.prisma.appointmentItem.findMany({ where: { appointmentId: booked.id } });
+      const byId = new Map(items.map((i) => [i.id, i]));
+      expect(byId.get(line.id)).toMatchObject({ discountMinor: 2_000_000n, totalMinor: 8_000_000n });
+      expect(byId.get(haircut.id)).toMatchObject({ discountMinor: 0n, totalMinor: CUT });
+      const after = await harness.prisma.appointment.findUniqueOrThrow({ where: { id: booked.id } });
+      expect(after.totalMinor).toBe(13_000_000n);
+    });
+
     it('carries the discount through a reschedule without consuming the code again', async () => {
       const code = uniqueCode('MOVE');
       const promoId = (await createPromo({ code, maxRedemptions: 5 })).body.data.id;

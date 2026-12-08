@@ -588,8 +588,15 @@ export class PromotionsService {
 
     // Spread the discount back over the lines, so refunding one service of
     // three later knows how much of the discount belonged to it.
+    // Only the lines the promotion targets carry it: "20% off colouring" must
+    // not show up as a discount on the haircut beside it.
+    const targeted = new Set(promotion.services.map((s) => s.serviceId));
+    const carrying =
+      targeted.size === 0
+        ? basket.lines
+        : basket.lines.filter((line) => line.serviceId && targeted.has(line.serviceId));
     const allocation = allocateDiscount(
-      basket.lines.map((line) => ({ id: line.id, amountMinor: line.amountMinor })),
+      carrying.map((line) => ({ id: line.id, amountMinor: line.amountMinor })),
       evaluated.discountMinor,
     );
 
@@ -656,7 +663,13 @@ export class PromotionsService {
     }
 
     const newDiscount = basket.existingDiscountMinor + evaluated.discountMinor;
-    const newTotal = basket.grossMinor - newDiscount + basket.taxMinor;
+    // `grossMinor` built from line totals already has earlier discounts taken
+    // off, so only this promotion's amount comes off it. Subtracting the
+    // running total there would charge the first discount twice.
+    const newTotal =
+      basket.grossMinor -
+      (basket.grossIsNet ? evaluated.discountMinor : newDiscount) +
+      basket.taxMinor;
     const totalMinor = newTotal < 0n ? 0n : newTotal;
 
     await tx.appointment.updateMany({
@@ -854,6 +867,29 @@ export class PromotionsService {
       };
     }
 
+    // Two promotions combine only when BOTH say they may. The flag is opt-in
+    // (default false), so a ticket takes one discount unless the business
+    // deliberately marked the offers as combinable.
+    if (basket.appointmentId) {
+      const others = await tx.promotionRedemption.findMany({
+        where: {
+          companyId,
+          appointmentId: basket.appointmentId,
+          promotionId: { not: promotion.id },
+        },
+        select: { promotion: { select: { isStackable: true } } },
+      });
+      if (others.length > 0 && (!promotion.isStackable || others.some((o) => !o.promotion.isStackable))) {
+        return {
+          ...none,
+          problem: {
+            code: 'NOT_STACKABLE',
+            message: 'This booking already has a promotion that cannot be combined with another.',
+          },
+        };
+      }
+    }
+
     const branchIds = new Set(promotion.branches.map((b) => b.branchId));
     if (branchIds.size > 0 && (!basket.branchId || !branchIds.has(basket.branchId))) {
       return {
@@ -994,6 +1030,7 @@ export class PromotionsService {
             : [{ id: appointment.id, serviceId: null, amountMinor: gross }],
         subtotalMinor: gross,
         grossMinor: gross,
+        grossIsNet: linesTotal > 0n,
         taxMinor: appointment.taxMinor,
         existingDiscountMinor: appointment.discountMinor,
         itemIds: appointment.items.map((item) => item.id),
@@ -1234,6 +1271,8 @@ interface Basket {
   /** Everything on the ticket, before discount. */
   subtotalMinor: bigint;
   grossMinor: bigint;
+  /** True when `grossMinor` is a sum of line totals, which are net of earlier discounts. */
+  grossIsNet?: boolean;
   taxMinor: bigint;
   /** Discounts already on the appointment, so a second promotion adds to them. */
   existingDiscountMinor: bigint;

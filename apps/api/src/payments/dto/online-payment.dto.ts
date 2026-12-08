@@ -39,6 +39,8 @@ export const refundOnlinePaymentSchema = z
     /** Omit for everything still refundable. Some providers refund whole payments only. */
     amountMinor: minorUnits.optional(),
     reason: z.string().trim().min(3, 'Say why.').max(512),
+    /** Send the same key when retrying, so one click is one refund. */
+    idempotencyKey: z.string().trim().min(8).max(128).optional(),
   })
   .strict();
 export type RefundOnlinePaymentDto = z.infer<typeof refundOnlinePaymentSchema>;

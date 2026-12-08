@@ -255,7 +255,7 @@ The API makes the same check at boot and will not start against a privileged con
 [TenantPrismaService] Tenant connection established — 64/79 models are company-scoped and guarded
 ```
 
-`GET /api/v1/health/tenancy` reports which resolvers are live, the pooling mode, and how
+`GET /api/v1/health/tenancy` (platform operators only) reports which resolvers are live, the pooling mode, and how
 many models are guarded — answerable during an incident without shell access.
 
 ---

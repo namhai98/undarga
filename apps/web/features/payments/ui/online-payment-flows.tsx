@@ -93,7 +93,7 @@ export function AppointmentOnlinePayment({
       });
       setId(started.id);
     } catch (caught) {
-      setError(startError(caught));
+      setError(t(startError(caught)));
     }
   };
 
@@ -251,7 +251,7 @@ export function InvoiceOnlinePayment({
       const started = await pay.mutateAsync({ invoiceId, idempotencyKey: newIdempotencyKey() });
       setId(started.id);
     } catch (caught) {
-      setError(startError(caught));
+      setError(t(startError(caught)));
     }
   };
 
@@ -315,7 +315,7 @@ export function PublicBookingPayment({ slug, offer }: { slug: string; offer: Pub
       const started = await start.mutateAsync(newIdempotencyKey());
       setId(started.id);
     } catch (caught) {
-      setError(startError(caught));
+      setError(t(startError(caught)));
     }
   };
 

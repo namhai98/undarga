@@ -1,5 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
+import { LoginAttemptsService } from '../src/auth/login-attempts.service';
+import { CustomerAuthService } from '../src/customer-portal/customer-auth.service';
 import { MailerService } from '../src/mail/mailer.service';
 import { createTestHarness, type TestHarness } from './support/test-app';
 import { seedWorld, type SeededWorld } from './support/seed';
@@ -60,14 +62,48 @@ describe('customer portal', () => {
   };
   const newEmail = (label: string) => `portal-${label}-${Date.now()}-${unique++}@example.com`;
 
-  /** Request a code, read it from the mailer, exchange it. */
-  async function signIn(email: string, slug = SLUG) {
+  /**
+   * Every request here comes from one loopback address and within seconds, so
+   * the suite would trip the per-address limits and the resend cooldown that
+   * real callers meet. Tests that are ABOUT those limits do not call this.
+   */
+  async function freshCaller() {
+    (
+      harness.app.get(LoginAttemptsService) as unknown as { local: Map<string, unknown> }
+    ).local.clear();
+    await harness.prisma.$executeRaw`
+      UPDATE customer_login_code SET created_at = created_at - interval '2 minutes'
+       WHERE created_at > now() - interval '1 minute'`;
+  }
+
+  /** Request a code and return it, as the customer would read it in the email. */
+  async function codeFor(email: string, slug = SLUG) {
+    await freshCaller();
     const spy = jest.spyOn(mailer, 'sendCustomerSignInCode').mockResolvedValue();
     await as().post(`/customer/auth/${slug}/request-code`, { email }).expect(202);
     const code = spy.mock.calls.at(-1)?.[0].code;
     spy.mockRestore();
     expect(code).toMatch(/^\d{6}$/);
-    const res = await as().post(`/customer/auth/${slug}/verify`, { email, code }).expect(200);
+    return code as string;
+  }
+
+  /**
+   * Request a code, read it from the mailer, exchange it — giving the phone
+   * number on the record, which a first sign-in to an online-made record needs.
+   */
+  async function signIn(email: string, slug = SLUG) {
+    const code = await codeFor(email, slug);
+    const onFile = await harness.prisma.companyCustomer.findFirst({
+      where: { email, company: { slug } },
+      select: { phone: true },
+    });
+    const res = await as()
+      .post(`/customer/auth/${slug}/verify`, {
+        email,
+        code,
+        ...(onFile?.phone ? { phone: onFile.phone } : {}),
+      })
+      .expect(200);
     return {
       token: res.body.data.accessToken as string,
       cookie: res.headers['set-cookie'] as unknown as string[],
@@ -192,8 +228,22 @@ describe('customer portal', () => {
       for (let i = 0; i < 4; i++) {
         await as().post(`/customer/auth/${SLUG}/verify`, { email, code: wrong }).expect(401);
       }
-      // Burnt: the right code no longer works either.
-      await as().post(`/customer/auth/${SLUG}/verify`, { email, code }).expect(401);
+      // Burnt: the right code no longer works either — and this caller is now
+      // being slowed down as well, which is why the answer is a 429.
+      const customer = await customerByEmail(email);
+      const row = await harness.prisma.customerLoginCode.findFirstOrThrow({
+        where: { companyCustomerId: customer.id },
+      });
+      expect(row.consumedAt).not.toBeNull();
+      const slowed = await as().post(`/customer/auth/${SLUG}/verify`, { email, code });
+      expect(slowed.status).toBe(429);
+      expect(slowed.body.error.code).toBe('TOO_MANY_ATTEMPTS');
+      // From an address that is not being slowed, the burnt code still fails.
+      await expect(
+        harness.app
+          .get(CustomerAuthService)
+          .verify(SLUG, email, code, { ipAddress: '203.0.113.5' }, customer.phone ?? undefined),
+      ).rejects.toMatchObject({ code: 'SIGN_IN_CODE_INVALID' });
     });
 
     it('files the sign-in under the customer, not an anonymous request', async () => {
@@ -222,7 +272,8 @@ describe('customer portal', () => {
           as().post(`/customer/auth/${SLUG}/verify`, { email, code: wrong(n) }),
         ),
       );
-      expect(results.every((r) => r.status === 401)).toBe(true);
+      // 401 for a counted guess; 429 once the caller itself is being slowed.
+      expect(results.every((r) => r.status === 401 || r.status === 429)).toBe(true);
 
       const customer = await customerByEmail(email);
       const row = await harness.prisma.customerLoginCode.findFirstOrThrow({
@@ -232,7 +283,12 @@ describe('customer portal', () => {
       // Read-then-write would lose most of these to one another.
       expect(row.attempts).toBeGreaterThanOrEqual(5);
       expect(row.consumedAt).not.toBeNull();
-      await as().post(`/customer/auth/${SLUG}/verify`, { email, code }).expect(401);
+      expect(row.attempts).toBeLessThanOrEqual(10);
+      await expect(
+        harness.app
+          .get(CustomerAuthService)
+          .verify(SLUG, email, code, { ipAddress: '203.0.113.6' }, customer.phone ?? undefined),
+      ).rejects.toMatchObject({ code: 'SIGN_IN_CODE_INVALID' });
     });
 
     it('stops sending codes after five an hour, without saying so', async () => {
@@ -243,9 +299,190 @@ describe('customer portal', () => {
       for (let i = 0; i < 6; i++) {
         const res = await as().post(`/customer/auth/${SLUG}/request-code`, { email }).expect(202);
         answers.push(res.body.data);
+        // Step past the resend cooldown, staying inside the hour.
+        await harness.prisma.$executeRaw`
+          UPDATE customer_login_code SET created_at = created_at - interval '1 minute'`;
       }
       expect(spy).toHaveBeenCalledTimes(5);
       expect(new Set(answers.map((a) => JSON.stringify(a))).size).toBe(1);
+    });
+
+    it('does not send a second code straight after the first, and the first keeps working', async () => {
+      const email = newEmail('cooldown');
+      await bookAs(email, at(21, '10:00'));
+      await freshCaller();
+      const spy = jest.spyOn(mailer, 'sendCustomerSignInCode').mockResolvedValue();
+      const first = await as().post(`/customer/auth/${SLUG}/request-code`, { email }).expect(202);
+      const again = await as().post(`/customer/auth/${SLUG}/request-code`, { email }).expect(202);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(again.body.data).toEqual(first.body.data);
+
+      const code = spy.mock.calls[0]![0].code;
+      await as()
+        .post(`/customer/auth/${SLUG}/verify`, { email, code, phone: phoneFor(email) })
+        .expect(200);
+      // Single use: the same code is worthless a moment later.
+      await as()
+        .post(`/customer/auth/${SLUG}/verify`, { email, code, phone: phoneFor(email) })
+        .expect(401);
+    });
+
+    it('caps wrong guesses per customer across codes, addresses and resends', async () => {
+      const email = newEmail('cumulative');
+      await bookAs(email, at(21, '11:00'));
+      const auth = harness.app.get(CustomerAuthService);
+      const guess = (code: string, n: number) =>
+        auth.verify(SLUG, email, code, { ipAddress: `192.0.2.${n}` }, phoneFor(email));
+      const other = (code: string) => (code === '000000' ? '111111' : '000000');
+
+      // Two codes, five wrong guesses each, every guess from a new address.
+      const first = await codeFor(email);
+      for (let i = 0; i < 5; i++) await expect(guess(other(first), i)).rejects.toBeDefined();
+      const second = await codeFor(email);
+      for (let i = 0; i < 5; i++) await expect(guess(other(second), 10 + i)).rejects.toBeDefined();
+
+      // Guessed out for the hour: no third code is sent, whoever asks...
+      await freshCaller();
+      const spy = jest.spyOn(mailer, 'sendCustomerSignInCode').mockResolvedValue();
+      await as().post(`/customer/auth/${SLUG}/request-code`, { email }).expect(202);
+      expect(spy).not.toHaveBeenCalled();
+      spy.mockRestore();
+
+      // ...and even a live, correct code is refused until the hour has passed.
+      const customer = await customerByEmail(email);
+      const hashes = (auth as unknown as { hashCode(id: string, code: string): string }).hashCode(
+        customer.id,
+        '424242',
+      );
+      await harness.prisma.customerLoginCode.create({
+        data: {
+          companyId: world.companyA.id,
+          companyCustomerId: customer.id,
+          codeHash: hashes,
+          expiresAt: new Date(Date.now() + 600_000),
+        },
+      });
+      await expect(guess('424242', 99)).rejects.toMatchObject({ code: 'SIGN_IN_CODE_INVALID' });
+
+      // An hour on, the same code works: nothing here is permanent.
+      await harness.prisma.$executeRaw`
+        UPDATE customer_login_code SET created_at = created_at - interval '61 minutes'
+         WHERE company_customer_id = ${customer.id}::uuid AND consumed_at IS NOT NULL`;
+      await expect(guess('424242', 100)).resolves.toMatchObject({ accessToken: expect.any(String) });
+    });
+  });
+
+  // ===========================================================================
+  describe('email ownership', () => {
+    it('does not open an online-made record with the emailed code alone', async () => {
+      // Someone books and types an address that is not theirs (a typo, or on
+      // purpose). Whoever owns that mailbox gets the code — and nothing else.
+      const email = newEmail('mistyped');
+      const appointment = await bookAs(email, at(22, '10:00'));
+      const before = await customerByEmail(email);
+      expect(before.emailOwnershipPending).toBe(true);
+      expect(before.emailVerifiedAt).toBeNull();
+
+      const code = await codeFor(email);
+      const alone = await as().post(`/customer/auth/${SLUG}/verify`, { email, code }).expect(403);
+      expect(alone.body.error.code).toBe('OWNERSHIP_CONFIRMATION_REQUIRED');
+      expect(alone.body.data).toBeUndefined();
+      expect(alone.headers['set-cookie']).toBeUndefined();
+
+      // A guessed phone number is a wrong guess, and is counted as one.
+      const wrong = await as()
+        .post(`/customer/auth/${SLUG}/verify`, { email, code, phone: '+97611112222' })
+        .expect(401);
+      expect(wrong.body.error.code).toBe('SIGN_IN_CODE_INVALID');
+      const counted = await harness.prisma.customerLoginCode.findFirstOrThrow({
+        where: { companyCustomerId: before.id },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(counted.attempts).toBe(1);
+      expect(counted.consumedAt).toBeNull();
+      expect((await customerByEmail(email)).customerIdentityId).toBeNull();
+
+      // The person who made the booking knows the number they gave.
+      const ok = await as()
+        .post(`/customer/auth/${SLUG}/verify`, { email, code, phone: phoneFor(email) })
+        .expect(200);
+      const after = await customerByEmail(email);
+      expect(after.emailOwnershipPending).toBe(false);
+      expect(after.emailVerifiedAt).not.toBeNull();
+      expect(after.customerIdentityId).not.toBeNull();
+
+      // The booking they made is still theirs.
+      const list = await as(ok.body.data.accessToken).get('/customer/appointments').expect(200);
+      expect(list.body.data.items.map((a: { id: string }) => a.id)).toContain(appointment.id);
+
+      // Proved once: the next sign-in needs only the code.
+      const next = await codeFor(email);
+      await as().post(`/customer/auth/${SLUG}/verify`, { email, code: next }).expect(200);
+    });
+
+    it('needs no phone number for an address the business entered itself', async () => {
+      const staff = await harness.staffTokenForCompany(world.userA.email, world.companyA.id);
+      const email = newEmail('by-staff');
+      const created = await as(staff)
+        .post(`/companies/${world.companyA.id}/customers`, {
+          firstName: 'Entered',
+          lastName: 'ByStaff',
+          email,
+          phone: phoneFor(email),
+        })
+        .expect(201);
+      expect((await customerByEmail(email)).emailOwnershipPending).toBe(false);
+
+      const code = await codeFor(email);
+      await as().post(`/customer/auth/${SLUG}/verify`, { email, code }).expect(200);
+      const after = await customerByEmail(email);
+      expect(after.id).toBe(created.body.data.id);
+      expect(after.emailVerifiedAt).not.toBeNull();
+    });
+
+    it('does not attach a stranger’s booking to a customer because their email was typed', async () => {
+      // A real customer, signed in to the portal.
+      const email = newEmail('owner');
+      await bookAs(email, at(22, '12:00'));
+      const owner = await signIn(email);
+      const record = await customerByEmail(email);
+
+      // Someone else books with that email and their own phone number.
+      const strangerPhone = `+9768${String(1_000_000 + unique++).slice(-7)}`;
+      const theirs = await bookAs(email, at(22, '14:00'), strangerPhone);
+
+      // A separate record, without the unproved address; staff are told why.
+      expect(theirs.customerId).not.toBe(record.id);
+      const stranger = await harness.prisma.companyCustomer.findUniqueOrThrow({
+        where: { id: theirs.customerId },
+      });
+      expect(stranger.email).toBeNull();
+      expect(stranger.phone).toBe(strangerPhone);
+      expect(theirs.internalNote).toContain(email);
+      expect(theirs.internalNote).toContain('not verified');
+
+      // The owner's portal does not show it, and cannot open it.
+      const list = await as(owner.token).get('/customer/appointments').expect(200);
+      expect(list.body.data.items.map((a: { id: string }) => a.id)).not.toContain(theirs.id);
+      await as(owner.token).get(`/customer/appointments/${theirs.id}`).expect(404);
+    });
+
+    it('keeps a code inside the business it was issued for', async () => {
+      const email = newEmail('tenant');
+      await bookAs(email, at(22, '16:00'));
+      // The same address is a customer of company B as well.
+      await harness.prisma.companyCustomer.create({
+        data: { companyId: world.companyB.id, firstName: 'Other', email, phone: phoneFor(email) },
+      });
+      const code = await codeFor(email, SLUG);
+      await freshCaller();
+      await as()
+        .post(`/customer/auth/${world.companyB.slug}/verify`, { email, code, phone: phoneFor(email) })
+        .expect(401);
+      // Still good where it belongs.
+      await as()
+        .post(`/customer/auth/${SLUG}/verify`, { email, code, phone: phoneFor(email) })
+        .expect(200);
     });
 
     it('keeps the realms apart', async () => {
@@ -258,6 +495,51 @@ describe('customer portal', () => {
       const staff = await harness.staffTokenForCompany(world.userA.email, world.companyA.id);
       await as(staff).get('/customer/me').expect(401);
       await as().get('/customer/me').expect(401);
+    });
+
+    it('ends the old address holder’s access when the business changes the email', async () => {
+      const email = newEmail('moved');
+      await bookAs(email, at(20, '10:00'));
+      const { token, cookie } = await signIn(email);
+      await as(token).get('/customer/me').expect(200);
+
+      const staff = await harness.staffTokenForCompany(world.userA.email, world.companyA.id);
+      const customer = await customerByEmail(email);
+      const corrected = newEmail('corrected');
+      await as(staff)
+        .patch(`/companies/${world.companyA.id}/customers/${customer.id}`, { email: corrected })
+        .expect(200);
+
+      // The access token stops on its next use, and the cookie cannot mint another.
+      await as(token).get('/customer/me').expect(401);
+      await request(http)
+        .post(api(`/customer/auth/${SLUG}/refresh`))
+        .set('Cookie', cookie)
+        .expect(401);
+
+      // The new address signs in as its own person, not under the old identity.
+      const before = customer.customerIdentityId;
+      const fresh = await signIn(corrected);
+      await as(fresh.token).get('/customer/me').expect(200);
+      const after = await customerByEmail(corrected);
+      expect(after.id).toBe(customer.id);
+      expect(after.customerIdentityId).not.toBeNull();
+      expect(after.customerIdentityId).not.toBe(before);
+    });
+
+    it('leaves the session alone when an edit does not touch the email', async () => {
+      const email = newEmail('kept');
+      await bookAs(email, at(20, '12:00'));
+      const { token } = await signIn(email);
+      const staff = await harness.staffTokenForCompany(world.userA.email, world.companyA.id);
+      const customer = await customerByEmail(email);
+      await as(staff)
+        .patch(`/companies/${world.companyA.id}/customers/${customer.id}`, {
+          firstName: 'Renamed',
+          email,
+        })
+        .expect(200);
+      await as(token).get('/customer/me').expect(200);
     });
 
     it('rotates the refresh token and treats reuse as theft', async () => {

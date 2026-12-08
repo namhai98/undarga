@@ -6,9 +6,10 @@
  * development, but it is not a migration framework: it sends the file as one
  * simple-protocol query so DO $$ ... $$ blocks and multi-statement DDL work.
  *
- * Also sets development passwords on the two application roles, which the SQL
- * deliberately creates without any — a role with a password baked into a
- * committed file is a credential in git.
+ * Also sets the two application roles' passwords, which the SQL deliberately
+ * creates without any — a role with a password baked into a committed file is
+ * a credential in git. From APP_TENANT_PASSWORD / APP_PLATFORM_PASSWORD when
+ * set; the development defaults only on a local database; otherwise untouched.
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -40,25 +41,30 @@ async function main() {
     await client.query(sql);
 
     // Passwords come from the environment so nothing sensitive lives in the
-    // SQL file. In production these roles are provisioned by infrastructure and
-    // this block is a no-op.
-    const tenantPassword = process.env.APP_TENANT_PASSWORD || 'app_tenant_dev';
-    const platformPassword = process.env.APP_PLATFORM_PASSWORD || 'app_platform_dev';
-
-    // Both roles: app_platform bypasses row-level security, so a known default
-    // password on it would be worse than on the tenant role.
-    if (
-      process.env.NODE_ENV === 'production' &&
-      (!process.env.APP_TENANT_PASSWORD || !process.env.APP_PLATFORM_PASSWORD)
-    ) {
-      console.error(
-        'Refusing to set a default role password in production: set APP_TENANT_PASSWORD and APP_PLATFORM_PASSWORD.',
-      );
+    // SQL file. With none given, the well-known development passwords are set
+    // ONLY on a database on this machine. This script is run by hand against
+    // real databases too, from shells where NODE_ENV is whatever it happens to
+    // be — and one of these roles bypasses row-level security. A remote
+    // database never gets a default password: its roles are left as they are.
+    const tenantGiven = process.env.APP_TENANT_PASSWORD;
+    const platformGiven = process.env.APP_PLATFORM_PASSWORD;
+    if (Boolean(tenantGiven) !== Boolean(platformGiven)) {
+      console.error('Set both APP_TENANT_PASSWORD and APP_PLATFORM_PASSWORD, or neither.');
       process.exit(1);
     }
-
-    await client.query(`ALTER ROLE app_tenant   WITH PASSWORD '${escape(tenantPassword)}'`);
-    await client.query(`ALTER ROLE app_platform WITH PASSWORD '${escape(platformPassword)}'`);
+    const localDev = isLocalDatabase(url) && process.env.NODE_ENV !== 'production';
+    if (tenantGiven && platformGiven) {
+      await client.query(`ALTER ROLE app_tenant   WITH PASSWORD '${escape(tenantGiven)}'`);
+      await client.query(`ALTER ROLE app_platform WITH PASSWORD '${escape(platformGiven)}'`);
+    } else if (localDev) {
+      await client.query(`ALTER ROLE app_tenant   WITH PASSWORD 'app_tenant_dev'`);
+      await client.query(`ALTER ROLE app_platform WITH PASSWORD 'app_platform_dev'`);
+    } else {
+      console.log(
+        'Role passwords left unchanged: this is not a local development database and ' +
+          'APP_TENANT_PASSWORD / APP_PLATFORM_PASSWORD are not set.',
+      );
+    }
 
     const { rows } = await client.query('SELECT count(*)::int AS count FROM tables_missing_rls');
     if (rows[0].count > 0) {
@@ -79,6 +85,18 @@ async function main() {
     console.log('Hardening applied. Every company-owned table has an RLS policy.');
   } finally {
     await client.end();
+  }
+}
+
+/** A database on this machine (or a compose service named for one). */
+function isLocalDatabase(url) {
+  try {
+    const host = new URL(url).hostname.replace(/^\[|\]$/g, '');
+    return ['localhost', '127.0.0.1', '::1', 'postgres', 'db', 'host.docker.internal'].includes(
+      host,
+    );
+  } catch {
+    return false;
   }
 }
 

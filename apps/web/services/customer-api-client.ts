@@ -203,11 +203,11 @@ export const customerApiClient = {
       { anonymous: true },
     ),
 
-  async verify(slug: string, email: string, code: string) {
+  async verify(slug: string, email: string, code: string, phone?: string) {
     const session = await send<{ accessToken: string; expiresIn: number }>(
       'POST',
       `${authPath(slug)}/verify`,
-      { email, code },
+      phone ? { email, code, phone } : { email, code },
       { anonymous: true },
     );
     customerSession.signIn(slug, session.accessToken, session.expiresIn);

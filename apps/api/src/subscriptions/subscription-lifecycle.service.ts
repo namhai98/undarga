@@ -116,6 +116,13 @@ export class SubscriptionLifecycleService {
         });
       }
       if (status === 'EXPIRED') {
+        // The operator is granting time. An invoice already overdue would have
+        // the next sweep mark this PAST_DUE with a grace date in the past —
+        // expired again within the hour — so its due date moves with the grant.
+        await tx.subscriptionInvoice.updateMany({
+          where: { companyId, subscriptionId: sub.id, status: 'OPEN', dueAt: { lte: now } },
+          data: { dueAt: addDays(now, days) },
+        });
         return updateSubscription(tx, companyId, sub.id, {
           status: 'ACTIVE',
           currentPeriodStart: now,

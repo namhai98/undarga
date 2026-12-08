@@ -596,6 +596,61 @@ describe('appointment engine', () => {
       expect(audit).not.toBeNull();
     });
 
+    it('takes what was paid along to the new appointment', async () => {
+      const original = (await book({ employeeId: e1, startsAt: at(day(11), '10:00') })).body.data;
+      expect(original).toBeDefined();
+      const total = BigInt(original.totalMinor);
+      expect(total).toBeGreaterThan(1000n);
+      const payUrl = `/api/v1/companies/${world.companyA.id}/payments`;
+
+      // Paid in full, then part of it given back.
+      const paid = await post(payUrl, {
+        appointmentId: original.id,
+        amountMinor: total.toString(),
+        method: 'CASH',
+      });
+      expect(paid.status).toBe(201);
+      const refunded = await post(`${payUrl}/${paid.body.data.id}/refund`, {
+        amountMinor: '1000',
+        reason: 'Goodwill',
+      });
+      expect(refunded.status).toBe(200);
+
+      const res = await post(`${base()}/${original.id}/reschedule`, {
+        startsAt: at(day(11), '10:30'),
+      });
+      expect(res.status).toBe(200);
+      const moved = res.body.data;
+
+      // The new booking is the paid one — nothing is asked for twice.
+      const balance = (await get(`${base()}/${moved.id}/balance`)).body.data;
+      expect(balance.paidMinor).toBe(total.toString());
+      expect(balance.refundedMinor).toBe('1000');
+      expect(balance.outstandingMinor).toBe('1000');
+      expect(moved.paymentStatus).toBe('PARTIALLY_REFUNDED');
+
+      // The cancelled original holds no money, and its cached total agrees.
+      const old = await harness.prisma.appointment.findUniqueOrThrow({
+        where: { id: original.id },
+        select: { paidMinor: true, refundedMinor: true, paymentStatus: true },
+      });
+      expect(old).toEqual({ paidMinor: 0n, refundedMinor: 0n, paymentStatus: 'UNPAID' });
+      expect(
+        await harness.prisma.payment.count({ where: { appointmentId: original.id } }),
+      ).toBe(0);
+      expect(await harness.prisma.refund.count({ where: { appointmentId: original.id } })).toBe(0);
+      expect(await harness.prisma.refund.count({ where: { appointmentId: moved.id } })).toBe(1);
+
+      // The payment can still be refunded, now against the booking that exists.
+      const rest = await post(`${payUrl}/${paid.body.data.id}/refund`, {
+        amountMinor: '500',
+        reason: 'More goodwill',
+      });
+      expect(rest.status).toBe(200);
+      const after = (await get(`${base()}/${moved.id}/balance`)).body.data;
+      expect(after.refundedMinor).toBe('1500');
+    });
+
     it('refuses to move onto a slot someone else holds, leaving the original intact', async () => {
       const blocker = await book({ employeeId: e2, startsAt: at(d(), '16:00') });
       expect(blocker.status).toBe(201);
@@ -667,6 +722,39 @@ describe('appointment engine', () => {
       const someoneElses = (await get(base(), ownerA, { employeeId: e2, from: d(), to: d() })).body
         .data.items[0].id;
       expect((await get(`${base()}/${someoneElses}`, token)).status).toBe(404);
+    });
+  });
+
+  describe('the price of "anyone"', () => {
+    const d = () => day(9);
+
+    it('charges the quoted service price when the system picks the person', async () => {
+      const servicePrice = (
+        await harness.prisma.service.findUniqueOrThrow({ where: { id: haircut } })
+      ).priceMinor;
+      const own = servicePrice + 1_500_000n;
+      // Everyone who can do it has a price of their own.
+      await harness.prisma.employeeService.updateMany({
+        where: { companyId: world.companyA.id, serviceId: haircut },
+        data: { priceOverrideMinor: own },
+      });
+      try {
+        // Nobody chosen: quoted the service's price, charged the service's price.
+        const anyone = await book({ startsAt: at(d(), '10:00') });
+        expect(anyone.status).toBe(201);
+        expect(anyone.body.data.employee).not.toBeNull();
+        expect(anyone.body.data.subtotalMinor).toBe(servicePrice.toString());
+
+        // A person chosen: their price, which is what the booker was shown.
+        const chosen = await book({ employeeId: e1, startsAt: at(d(), '13:00') });
+        expect(chosen.status).toBe(201);
+        expect(chosen.body.data.subtotalMinor).toBe(own.toString());
+      } finally {
+        await harness.prisma.employeeService.updateMany({
+          where: { companyId: world.companyA.id, serviceId: haircut },
+          data: { priceOverrideMinor: null },
+        });
+      }
     });
   });
 

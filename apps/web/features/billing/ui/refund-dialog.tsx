@@ -78,9 +78,13 @@ export function RefundDialog({ payment, onClose }: { payment: Payment; onClose: 
 
   return (
     <div
+      // Inline, not modal: the rest of the page stays reachable, so it must not
+      // claim otherwise to a screen reader. Escape closes it.
       role="dialog"
-      aria-modal="true"
       aria-labelledby="refund-title"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') onClose();
+      }}
       className="border-border/60 bg-background grid max-w-lg gap-4 rounded-lg border p-4 shadow-sm"
     >
       <header className="grid gap-1">
@@ -138,6 +142,8 @@ export function RefundDialog({ payment, onClose }: { payment: Payment; onClose: 
             </Label>
             <Input
               id="refund-amount"
+              // Opening the form puts the keyboard in it.
+              autoFocus
               inputMode="decimal"
               value={amount}
               className="tabular-nums"
@@ -145,7 +151,7 @@ export function RefundDialog({ payment, onClose }: { payment: Payment; onClose: 
             />
             {amountError ? (
               <p role="alert" className="text-destructive text-xs">
-                {amountError}
+                {t(amountError)}
               </p>
             ) : (
               <p className="text-muted-foreground text-xs">
@@ -186,7 +192,7 @@ export function RefundDialog({ payment, onClose }: { payment: Payment; onClose: 
             />
             {reason.length > 0 && reasonError ? (
               <p role="alert" className="text-destructive text-xs">
-                {reasonError}
+                {t(reasonError)}
               </p>
             ) : null}
           </div>

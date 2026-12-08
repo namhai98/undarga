@@ -1,6 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { AppConfig } from '../../config';
+import { InvitationDeliveryService } from '../../mail/invitation-delivery.service';
 import { AuditService } from '../../audit/audit.service';
+import { TokenHashService } from '../../auth/token-hash.service';
 import { ConflictError, ResourceNotFoundError, ValidationFailedError } from '../../common/errors';
 import { PlatformPrismaService } from '../../database/platform-prisma.service';
 import { SYSTEM_ROLES, SYSTEM_ROLE_PERMISSIONS } from '../../authz/permissions';
@@ -35,6 +38,19 @@ export interface ProvisionedCompany {
      * The onboarding UI branches on this rather than inferring it from status.
      */
     requiresInvitation: boolean;
+    /**
+     * Present exactly when `requiresInvitation` is true: the one-time
+     * invitation that activates the owner's membership. Its link is emailed to
+     * the owner; in production neither `token` nor `acceptUrl` is returned to
+     * the operator (InvitationDeliveryService).
+     */
+    invitation?: {
+      id: string;
+      expiresAt: Date;
+      delivery?: 'EMAILED' | 'NOT_SENT';
+      token?: string;
+      acceptUrl?: string;
+    };
   };
   roles: Array<{ id: string; key: string; name: string; isSystem: boolean }>;
 }
@@ -101,6 +117,9 @@ export class CompanyProvisioningService {
     private readonly prisma: PlatformPrismaService,
     private readonly directory: TenantDirectoryService,
     private readonly audit: AuditService,
+    private readonly hashes: TokenHashService,
+    private readonly config: AppConfig,
+    private readonly invitationDelivery: InvitationDeliveryService,
   ) {}
 
   async provision(input: ProvisionCompanyDto): Promise<ProvisionedCompany> {
@@ -143,6 +162,23 @@ export class CompanyProvisioningService {
       `Provisioned company ${result.company.slug} (${result.company.id}) ` +
         `with owner ${result.owner.email}`,
     );
+
+    // After the commit: the link goes to the owner's mailbox. What comes back
+    // to the operator is decided there — in production, no token and no link.
+    const provisionedOwner: ProvisionedCompany['owner'] = result.owner;
+    const pending = provisionedOwner.invitation;
+    if (pending?.token) {
+      const { token, ...rest } = pending;
+      provisionedOwner.invitation = {
+        ...rest,
+        ...(await this.invitationDelivery.deliver({
+          to: result.owner.email,
+          companyName: result.company.displayName,
+          token,
+          expiresAt: pending.expiresAt,
+        })),
+      };
+    }
 
     return {
       company: {
@@ -485,7 +521,14 @@ export class CompanyProvisioningService {
   ) {
     const existing = await tx.userAccount.findFirst({
       where: { email: input.email },
-      select: { id: true, email: true, fullName: true, status: true, deletedAt: true },
+      select: {
+        id: true,
+        email: true,
+        fullName: true,
+        status: true,
+        deletedAt: true,
+        emailVerifiedAt: true,
+      },
     });
 
     if (existing?.deletedAt) {
@@ -513,10 +556,25 @@ export class CompanyProvisioningService {
           // point at; it cannot be signed into until an invitation is accepted.
           status: 'INVITED',
         },
-        select: { id: true, email: true, fullName: true, status: true, deletedAt: true },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          status: true,
+          deletedAt: true,
+          emailVerifiedAt: true,
+        },
       }));
 
-    const canAlreadySignIn = existing !== null && existing.status === 'ACTIVE';
+    // An ACTIVE account is only proof of the person when the address was
+    // verified. Accepting an invitation creates an ACTIVE account without
+    // verifying anything (the inviter holds the link), so anyone could
+    // pre-register an address they do not control and be handed the company
+    // the moment an operator provisions it for that address. An unverified
+    // account goes through the invitation like a new one; the real holder
+    // signs in (or resets the password) to accept it.
+    const canAlreadySignIn =
+      existing !== null && existing.status === 'ACTIVE' && existing.emailVerifiedAt !== null;
 
     const membership = await tx.companyUser.create({
       data: {
@@ -535,6 +593,31 @@ export class CompanyProvisioningService {
       data: { companyId, companyUserId: membership.id, roleId: ownerRoleId },
     });
 
+    // The owner who cannot sign in yet needs a way in. Without this row the
+    // INVITED membership could never be activated: the tenant-side invitation
+    // endpoint refuses the address as "already a member".
+    let invitation: ProvisionedCompany['owner']['invitation'];
+    if (!canAlreadySignIn) {
+      const token = this.hashes.generate();
+      const expiresAt = new Date(Date.now() + this.config.auth.invitationTtlDays * 86_400_000);
+      const row = await tx.companyInvitation.create({
+        data: {
+          companyId,
+          email: account.email,
+          tokenHash: this.hashes.hash(token),
+          expiresAt,
+          invitedByCompanyUserId: null,
+          companyUserId: membership.id,
+        },
+        select: { id: true },
+      });
+      await tx.companyInvitationRole.create({
+        data: { companyId, invitationId: row.id, roleId: ownerRoleId },
+      });
+      // The plaintext leaves this method only to be emailed (see `provision`).
+      invitation = { id: row.id, token, expiresAt };
+    }
+
     return {
       userAccountId: account.id,
       companyUserId: membership.id,
@@ -543,6 +626,7 @@ export class CompanyProvisioningService {
       status: membership.status,
       accountCreated: existing === null,
       requiresInvitation: !canAlreadySignIn,
+      ...(invitation ? { invitation } : {}),
     };
   }
 

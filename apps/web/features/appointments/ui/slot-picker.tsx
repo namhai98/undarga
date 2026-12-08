@@ -75,7 +75,7 @@ export function SlotPicker(props: {
     return (
       <div className="border-border/60 rounded-lg border border-dashed p-6 text-center text-sm">
         {day?.unavailableReason
-          ? REASON_COPY[day.unavailableReason]
+          ? t(REASON_COPY[day.unavailableReason])
           : t('No available times for this date.')}
       </div>
     );
@@ -92,7 +92,12 @@ export function SlotPicker(props: {
           { count: day.slots.length, duration: day.serviceDurationMin, timezone: day.timezone },
         )}
       </p>
-      <div role="radiogroup" aria-label={t('Available times')} className="flex flex-wrap gap-2">
+      <div
+        role="radiogroup"
+        aria-label={t('Available times')}
+        aria-busy={availability.isPlaceholderData}
+        className={'flex flex-wrap gap-2' + (availability.isPlaceholderData ? ' opacity-50' : '')}
+      >
         {day.slots.map((slot) => {
           const active = props.selected === slot.startAt;
           return (
@@ -101,9 +106,12 @@ export function SlotPicker(props: {
               type="button"
               role="radio"
               aria-checked={active}
+              // While the next query loads these are the PREVIOUS day's (or
+              // person's) times: kept so the grid does not jump, not bookable.
+              disabled={availability.isPlaceholderData}
               onClick={() => props.onSelect(slot)}
               className={
-                'rounded-lg border px-2.5 py-1 text-sm tabular-nums transition-colors ' +
+                'rounded-lg border px-2.5 py-1 text-sm tabular-nums transition-colors disabled:pointer-events-none ' +
                 (active
                   ? 'border-primary bg-primary text-primary-foreground'
                   : 'border-border/60 bg-background hover:bg-muted')

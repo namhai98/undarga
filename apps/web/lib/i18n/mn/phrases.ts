@@ -266,4 +266,79 @@ export const phrases: Record<string, string> = {
   // Time off.
   'Recorded. {employeeName} is now unavailable for bookings in that period.':
     'Бүртгэлээ. {employeeName} тэр хугацаанд захиалга авахгүй.',
+
+  // Messages that used to reach the screen untranslated.
+  'Could not reach the server': 'Сервертэй холбогдож чадсангүй',
+  'Check your connection and try again.': 'Холболтоо шалгаад дахин оролдоно уу.',
+  'Those details did not work': 'Мэдээлэл таарсангүй',
+  'Check your email and password and try again.': 'И-мэйл, нууц үгээ шалгаад дахин оролдоно уу.',
+  'Too many attempts': 'Хэт олон оролдлого',
+  'Wait a moment before trying again.': 'Түр хүлээгээд дахин оролдоно уу.',
+  'Something went wrong on our side': 'Манай талд алдаа гарлаа',
+  'Please try again. If it keeps happening, contact support.':
+    'Дахин оролдоно уу. Давтагдвал тусламжийн албатай холбогдоно уу.',
+  'Could not sign you in': 'Нэвтэрч чадсангүй',
+  'This branch is closed on this date.': 'Энэ салбар тухайн өдөр амарна.',
+  'This service is not available at this branch.': 'Энэ үйлчилгээ тус салбарт байхгүй.',
+  'Nobody who provides this service is scheduled on this date.':
+    'Энэ үйлчилгээг үзүүлэх ажилтан тухайн өдөр ажиллахгүй.',
+  'No required room or equipment is available on this date.':
+    'Шаардлагатай өрөө, тоног төхөөрөмж тухайн өдөр сул биш.',
+  'No eligible staff member is scheduled for this service on this date.':
+    'Энэ үйлчилгээг үзүүлэх ажилтан тухайн өдөр ажиллахгүй.',
+  'No required resource is available for this service on this date.':
+    'Шаардлагатай нөөц тухайн өдөр сул биш.',
+  'That date has already passed.': 'Тэр өдөр өнгөрсөн.',
+  'That date is further ahead than this branch takes bookings.':
+    'Энэ салбар тийм хол өдрийн захиалга аваагүй байна.',
+  'Closed on this day.': 'Энэ өдөр амарна.',
+  'This service isn’t offered on this day.': 'Энэ үйлчилгээг тухайн өдөр үзүүлэхгүй.',
+  'Nobody is available for this service on this day.': 'Тухайн өдөр энэ үйлчилгээнд сул ажилтан алга.',
+  'No room is available for this service on this day.': 'Тухайн өдөр энэ үйлчилгээнд сул өрөө алга.',
+  'That day has passed.': 'Тэр өдөр өнгөрсөн.',
+  'Bookings aren’t open that far ahead yet.': 'Тийм хол өдрийн захиалга хараахан нээгдээгүй.',
+  'A refund must be more than zero.': 'Буцаалтын дүн тэгээс их байх ёстой.',
+  'Say why — it goes on the audit trail.': 'Шалтгаанаа бичнэ үү — аудитын бүртгэлд орно.',
+  Upcoming: 'Удахгүй болох',
+  Past: 'Өнгөрсөн',
+  Cancelled: 'Цуцлагдсан',
+  'You have no upcoming appointments.': 'Танд удахгүй болох захиалга алга.',
+  'No past appointments yet.': 'Өнгөрсөн захиалга алга.',
+  'No cancelled appointments.': 'Цуцлагдсан захиалга алга.',
+  'Could not load your appointments.': 'Таны захиалгыг ачаалж чадсангүй.',
+  'Could not load your gift cards.': 'Таны бэлгийн картыг ачаалж чадсангүй.',
+  'Could not load your payments.': 'Таны төлбөрийг ачаалж чадсангүй.',
+  'Could not load your profile.': 'Таны мэдээллийг ачаалж чадсангүй.',
+  'Could not load this card’s history.': 'Энэ картын түүхийг ачаалж чадсангүй.',
+  'Enter your first name.': 'Нэрээ оруулна уу.',
+  'Enter a phone number.': 'Утасны дугаар оруулна уу.',
+  'Your details were saved.': 'Таны мэдээлэл хадгалагдлаа.',
+  'Could not save. Try again.': 'Хадгалж чадсангүй. Дахин оролдоно уу.',
+  'That time is no longer available. Pick another.': 'Тэр цаг боломжгүй болсон. Өөр цаг сонгоно уу.',
+  'Something went wrong. Please try again.': 'Алдаа гарлаа. Дахин оролдоно уу.',
+  'Online payments are not available right now.': 'Онлайн төлбөр одоогоор боломжгүй байна.',
+  'The payment provider did not respond. Please try again in a moment.':
+    'Төлбөрийн үйлчилгээ хариу өгсөнгүй. Түр хүлээгээд дахин оролдоно уу.',
+  'Could not start the payment. Please try again.': 'Төлбөрийг эхлүүлж чадсангүй. Дахин оролдоно уу.',
+  'An invitation link was emailed to': 'Урилгын холбоосыг дараах хаяг руу имэйлээр илгээлээ:',
+  'Only they can open it.': 'Зөвхөн тэр хүн нээх боломжтой.',
+  'The invitation was created, but the email to': 'Урилга үүссэн боловч дараах хаяг руу имэйл',
+  'could not be sent. Use “Send a new link” to try again.':
+    'илгээж чадсангүй. «Шинэ холбоос илгээх»-ийг дарж дахин оролдоно уу.',
+  'An invitation link was emailed to them. Only they can open it.':
+    'Урилгын холбоосыг тэр хүнд имэйлээр илгээлээ. Зөвхөн тэр хүн нээх боломжтой.',
+  'The login was created, but the invitation email could not be sent. Send a new link from Members.':
+    'Нэвтрэх эрх үүссэн боловч урилгын имэйлийг илгээж чадсангүй. «Гишүүд» хэсгээс шинэ холбоос илгээнэ үү.',
+  'They get a one-time link by email. Only they can open it, and it expires after a few days.':
+    'Тэр хүнд нэг удаагийн холбоос имэйлээр очно. Зөвхөн тэр хүн нээх боломжтой бөгөөд хэдэн өдрийн дараа хүчингүй болно.',
+  'Send a new link': 'Шинэ холбоос илгээх',
+  'Send a new link to {email}': '{email} хаяг руу шинэ холбоос илгээх',
+  'Phone number you booked with': 'Захиалга хийсэн утасны дугаар',
+  'This is the first sign-in for this email, so we check the booking is yours.':
+    'Энэ имэйлээр анх удаа нэвтэрч байгаа тул захиалга таных мөн эсэхийг шалгаж байна.',
+  'The code or the phone number is not right. Check them, or send a new code.':
+    'Код эсвэл утасны дугаар буруу байна. Шалгаад дахин оролдох, эсвэл шинэ код авна уу.',
+  'Can be combined with other promotions': 'Бусад урамшуулалтай хослуулж болно',
+  'Two promotions apply to one booking only when both allow it. Left off, this one is always used alone.':
+    'Хоёр урамшуулал хоёулаа зөвшөөрсөн үед л нэг захиалгад хамт хэрэглэгдэнэ. Унтраалттай бол энэ урамшуулал үргэлж дангаараа хэрэглэгдэнэ.',
 };

@@ -146,7 +146,9 @@ export class CustomerPortalService {
       const [rows, total] = await Promise.all([
         tx.appointment.findMany({
           where,
-          orderBy: { startsAt: query.scope === 'upcoming' ? 'asc' : 'desc' },
+          // `id` breaks ties: two bookings at the same instant must not swap
+          // places between pages, or one is listed twice and one never.
+          orderBy: [{ startsAt: query.scope === 'upcoming' ? 'asc' : 'desc' }, { id: 'asc' }],
           skip: query.offset,
           take: query.limit,
           select: appointmentSelect(actor.companyId),

@@ -84,8 +84,9 @@ export class CustomerAuthController {
   async requestCode(
     @Param('companySlug', slugParam) slug: string,
     @Body(new ZodValidationPipe(requestCodeSchema)) dto: RequestCodeDto,
+    @Req() req: Request,
   ) {
-    return this.auth.requestCode(slug, dto.email);
+    return this.auth.requestCode(slug, dto.email, meta(req));
   }
 
   @Post('verify')
@@ -99,13 +100,20 @@ export class CustomerAuthController {
       'the refresh cookie. Five wrong guesses burn the code.',
   })
   @ApiResponse({ status: 401, description: 'SIGN_IN_CODE_INVALID — wrong, expired or used up.' })
+  @ApiResponse({
+    status: 403,
+    description:
+      'OWNERSHIP_CONFIRMATION_REQUIRED — the code is right, but the email on this record was ' +
+      'never proved. Send the same code again with `phone`.',
+  })
+  @ApiResponse({ status: 429, description: 'TOO_MANY_ATTEMPTS — wait `Retry-After` seconds.' })
   async verify(
     @Param('companySlug', slugParam) slug: string,
     @Body(new ZodValidationPipe(verifyCodeSchema)) dto: VerifyCodeDto,
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const tokens = await this.auth.verify(slug, dto.email, dto.code, meta(req));
+    const tokens = await this.auth.verify(slug, dto.email, dto.code, meta(req), dto.phone);
     return this.respond(res, slug, tokens);
   }
 

@@ -1,5 +1,5 @@
 import { SignInCodeInvalidError } from '../common/errors';
-import { CustomerAuthService } from './customer-auth.service';
+import { CustomerAuthService, samePhone } from './customer-auth.service';
 
 /**
  * The sign-in code's guess limit under concurrency. Parallel guesses all read
@@ -27,10 +27,18 @@ describe('CustomerAuthService.verify — guess limit', () => {
           firstName: 'Saraa',
           lastName: null,
           email: 'saraa@example.com',
+          phone: '+97699112233',
           customerIdentityId: 'ident-1',
+          emailOwnershipPending: false,
         }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
-      customerLoginCode: { findFirst: jest.fn().mockResolvedValue(live), updateMany },
+      customerLoginCode: {
+        findFirst: jest.fn().mockResolvedValue(live),
+        updateMany,
+        aggregate: jest.fn().mockResolvedValue({ _sum: { attempts: 0 } }),
+      },
+      $queryRaw: jest.fn().mockResolvedValue([]),
     };
     const db = { runInCompany: jest.fn((_id: string, fn: (t: typeof tx) => unknown) => fn(tx)) };
     const identities = { usable: jest.fn().mockResolvedValue(true) };
@@ -45,6 +53,7 @@ describe('CustomerAuthService.verify — guess limit', () => {
       {} as never,
       {} as never,
       { recordForCompany: jest.fn() } as never,
+      { assertAllowed: jest.fn(), recordFailure: jest.fn(), recordSuccess: jest.fn() } as never,
     );
     return { service, updateMany, identities };
   }
@@ -78,5 +87,20 @@ describe('CustomerAuthService.verify — guess limit', () => {
     });
     // No session was opened for it.
     expect(identities.usable).not.toHaveBeenCalled();
+  });
+});
+
+describe('samePhone', () => {
+  it('ignores punctuation and an optional country code', () => {
+    expect(samePhone('9911-2233', '+976 99112233')).toBe(true);
+    expect(samePhone('+97699112233', '99112233')).toBe(true);
+    expect(samePhone('99112233', '99112233')).toBe(true);
+  });
+  it('does not match a different number, a fragment, or nothing', () => {
+    expect(samePhone('99112234', '+97699112233')).toBe(false);
+    expect(samePhone('2233', '+97699112233')).toBe(false);
+    expect(samePhone(undefined, '+97699112233')).toBe(false);
+    expect(samePhone('99112233', null)).toBe(false);
+    expect(samePhone('', '')).toBe(false);
   });
 });

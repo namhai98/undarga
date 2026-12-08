@@ -335,7 +335,7 @@ function CancelForm({
             setError(null);
             cancel
               .mutateAsync(reason.trim() || undefined)
-              .then(onDone, (caught: unknown) => setError(refusalMessage(caught)));
+              .then(onDone, (caught: unknown) => setError(t(refusalMessage(caught))));
           }}
         >
           {cancel.isPending ? <Loader2 className="animate-spin" aria-hidden /> : null}
@@ -432,7 +432,7 @@ function RescheduleForm({
             move.mutateAsync(picked).then(
               (moved) => router.replace(`/portal/${slug}/appointments/${moved.id}`),
               (caught: unknown) => {
-                setError(refusalMessage(caught));
+                setError(t(refusalMessage(caught)));
                 setPicked(null);
                 void options.refetch();
               },

@@ -1,5 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { AppConfig } from '../config';
+import {
+  InvitationDeliveryService,
+  type InvitationDelivery,
+} from '../mail/invitation-delivery.service';
 import { AuditService } from '../audit/audit.service';
 import { ConflictError, ResourceNotFoundError, ValidationFailedError } from '../common/errors';
 import { PrivilegeEscalationError } from '../common/errors';
@@ -22,15 +26,15 @@ export interface InvitationSummary {
   revokedAt: Date | null;
 }
 
-export interface CreatedInvitation extends InvitationSummary {
-  /**
-   * Plaintext, returned EXACTLY ONCE — here and on rotate. Never stored, never
-   * listed, never logged, never put in an audit payload.
-   */
-  token: string;
-  /** Absent when WEB_APP_URL is not configured. */
-  acceptUrl?: string;
-}
+/**
+ * A new or rotated invitation, and how its link was delivered.
+ *
+ * In production there is no `token` and no `acceptUrl`: the link goes to the
+ * invited mailbox and to nobody else (InvitationDeliveryService). Outside
+ * production both are returned once, for development and tests. They are never
+ * stored, listed, logged or put in an audit payload.
+ */
+export interface CreatedInvitation extends InvitationSummary, InvitationDelivery {}
 
 /**
  * Derive status from timestamps.
@@ -60,14 +64,12 @@ export function statusOf(row: {
  * asking which world it is in.
  *
  * ---------------------------------------------------------------------------
- * NOTHING HERE SENDS EMAIL
+ * THE LINK IS EMAILED TO THE INVITED ADDRESS
  * ---------------------------------------------------------------------------
  *
- * There is no mail transport in the system yet. Rather than pretend, the
- * plaintext token is returned to the administrator once and they distribute the
- * link themselves. When the notification outbox lands in phase 6, sending
- * becomes an additional side effect of `create` — the token handling, the
- * expiry and the state machine do not change.
+ * `create` and `rotate` hand the plaintext token to InvitationDeliveryService,
+ * which emails the link and decides what (if anything) the caller gets back.
+ * In production the caller gets nothing but `delivery: 'EMAILED' | 'NOT_SENT'`.
  */
 @Injectable()
 export class InvitationsService {
@@ -80,6 +82,7 @@ export class InvitationsService {
     private readonly hashes: TokenHashService,
     private readonly audit: AuditService,
     private readonly config: AppConfig,
+    private readonly delivery: InvitationDeliveryService,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -115,7 +118,7 @@ export class InvitationsService {
         data: roles.map((role) => ({ companyId, invitationId: invitation.id, roleId: role.id })),
       });
 
-      return { invitation, roles };
+      return { invitation, roles, companyName: await this.companyName(tx, companyId) };
     });
 
     await this.audit.record({
@@ -130,8 +133,12 @@ export class InvitationsService {
 
     return {
       ...this.toSummary(created.invitation, created.roles),
-      token,
-      ...this.acceptUrl(token),
+      ...(await this.delivery.deliver({
+        to: email,
+        companyName: created.companyName,
+        token,
+        expiresAt,
+      })),
     };
   }
 
@@ -152,6 +159,10 @@ export class InvitationsService {
     const expiresAt = this.expiryFrom(expiresInDays);
 
     const rotated = await this.invitations.transaction(async (tx, companyId) => {
+      // Rotating hands the caller a working token for whatever roles the
+      // invitation carries, so it is the same grant as creating it.
+      await this.assertMayManage(tx, companyId, invitationId);
+
       const { count } = await tx.companyInvitation.updateMany({
         // Only a live invitation may be rotated. Reviving an accepted or
         // revoked one would resurrect a decision someone already made.
@@ -165,7 +176,10 @@ export class InvitationsService {
         throw new ResourceNotFoundError('CompanyInvitation', invitationId);
       }
 
-      return this.loadWithRoles(tx, companyId, invitationId);
+      return {
+        ...(await this.loadWithRoles(tx, companyId, invitationId)),
+        companyName: await this.companyName(tx, companyId),
+      };
     });
 
     await this.audit.record({
@@ -177,8 +191,13 @@ export class InvitationsService {
 
     return {
       ...this.toSummary(rotated.invitation, rotated.roles),
-      token,
-      ...this.acceptUrl(token),
+      // To the address on the invitation — the caller cannot redirect it.
+      ...(await this.delivery.deliver({
+        to: rotated.invitation.email,
+        companyName: rotated.companyName,
+        token,
+        expiresAt,
+      })),
     };
   }
 
@@ -188,6 +207,10 @@ export class InvitationsService {
 
   async revoke(invitationId: string): Promise<void> {
     const revoked = await this.invitations.transaction(async (tx, companyId) => {
+      // Withdrawing an invitation the caller could not have issued would let a
+      // junior inviter cancel the owner's decisions.
+      await this.assertMayManage(tx, companyId, invitationId);
+
       const { count } = await tx.companyInvitation.updateMany({
         where: { companyId, id: invitationId, acceptedAt: null, revokedAt: null },
         data: { revokedAt: new Date() },
@@ -305,6 +328,24 @@ export class InvitationsService {
     }
   }
 
+  /**
+   * Rotate and revoke act on an invitation someone else may have issued. The
+   * caller must hold everything its roles grant, exactly as on create. An
+   * unknown id passes through untouched so the caller's own 404 answers it.
+   */
+  private async assertMayManage(
+    tx: TenantTx,
+    companyId: string,
+    invitationId: string,
+  ): Promise<void> {
+    const roles = await tx.companyInvitationRole.findMany({
+      where: { companyId, invitationId },
+      select: { roleId: true },
+    });
+    if (roles.length === 0) return;
+    await this.assertNoEscalation(tx, companyId, roles.map((r) => r.roleId));
+  }
+
   private async assertNotAlreadyAMember(
     tx: TenantTx,
     companyId: string,
@@ -361,20 +402,12 @@ export class InvitationsService {
     return new Date(Date.now() + ttl * 86_400_000);
   }
 
-  /**
-   * Build the link from CONFIGURED origin, never from the request Host header.
-   *
-   * Host-header injection would otherwise produce an invitation pointing at an
-   * attacker's domain, and the recipient would hand over a valid one-time token
-   * by following it. When WEB_APP_URL is unset the caller gets the bare token
-   * and builds their own link.
-   */
-  private acceptUrl(token: string): { acceptUrl?: string } {
-    const base = this.config.app.webAppUrl;
-    if (!base) return {};
-    return {
-      acceptUrl: `${base.replace(/\/+$/, '')}/invitations/accept?token=${encodeURIComponent(token)}`,
-    };
+  private async companyName(tx: TenantTx, companyId: string): Promise<string> {
+    const company = await tx.company.findFirstOrThrow({
+      where: { id: companyId },
+      select: { displayName: true },
+    });
+    return company.displayName;
   }
 
   private async loadWithRoles(tx: TenantTx, companyId: string, invitationId: string) {

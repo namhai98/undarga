@@ -83,6 +83,16 @@ export function useRevokeInvitation() {
   });
 }
 
+export function useResendInvitation() {
+  const { activeCompanyId } = useSession();
+  const invalidate = useInvalidate();
+  return useMutation({
+    mutationFn: (invitationId: string) =>
+      membersService.resendInvitation(activeCompanyId!, invitationId),
+    onSuccess: invalidate,
+  });
+}
+
 export function usePermissionCatalog(enabled = true) {
   const { activeCompanyId } = useSession();
   return useQuery({

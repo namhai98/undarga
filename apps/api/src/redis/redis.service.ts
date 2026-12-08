@@ -59,6 +59,9 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
        */
       enableOfflineQueue: false,
       maxRetriesPerRequest: 1,
+      // A half-open socket hangs a command instead of failing it. Nothing sent
+      // through this connection is worth waiting longer than this for.
+      commandTimeout: 2_000,
       lazyConnect: true,
       // Keep trying in the background, but never faster than every 200ms and
       // never slower than every 5s.

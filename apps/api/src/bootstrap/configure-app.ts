@@ -88,7 +88,10 @@ export function configureApp(app: NestExpressApplication, config: AppConfig): vo
 function cookieOriginCheck(config: AppConfig) {
   const allowed = new Set(config.cors.origins);
   return (req: Request, res: Response, next: NextFunction) => {
-    if (req.method !== 'POST' || !/\/auth\/(?:[^/]+\/)?(?:refresh|logout)$/.test(req.path))
+    if (
+      req.method !== 'POST' ||
+      !/\/auth\/(?:[^/]+\/)?(?:refresh|logout|login|verify)$/.test(req.path)
+    )
       return next();
     const origin = req.headers.origin;
     if (!origin || allowed.has(origin) || isSameOrigin(req, origin)) return next();

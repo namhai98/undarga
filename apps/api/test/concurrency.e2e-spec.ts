@@ -1,5 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
+import { AuditPartitionService } from '../src/audit/audit-partition.service';
+import { AuditService } from '../src/audit/audit.service';
 import { MockPaymentProvider } from '../src/payments/gateway/mock.provider';
 import { PAYMENT_GATEWAY_PROVIDERS } from '../src/payments/gateway/payment-provider';
 import { PaymentSigner } from '../src/payments/gateway/payment-signer';
@@ -401,5 +403,111 @@ describe('concurrency — time off', () => {
       });
       expect(audited.map((a) => a.action)).toEqual([`time_off.${winner.toLowerCase()}`]);
     }
+  });
+});
+
+/**
+ * The audit trail's hash chain under concurrent writers. Each row used to be
+ * stamped with the time it was BUILT and linked to whichever row held the lock
+ * before it, so two writers that built in one order and locked in the other
+ * left a chain whose links ran against its timestamps — unverifiable, with
+ * nothing having been tampered with.
+ */
+describe('concurrency — audit chain', () => {
+  let harness: TestHarness;
+  let world: SeededWorld;
+
+  beforeAll(async () => {
+    harness = await createTestHarness();
+    world = await seedWorld(harness.prisma);
+  });
+  afterAll(async () => harness.close());
+
+  it('stays one verifiable chain when many rows are written at once', async () => {
+    const audit = harness.app.get(AuditService);
+    const companyId = world.companyA.id;
+
+    await Promise.all(
+      Array.from({ length: 40 }, (_, i) =>
+        audit.recordForCompany(companyId, {
+          action: 'qa.chain_probe',
+          resourceType: 'qa',
+          after: { i },
+        }),
+      ),
+    );
+
+    const written = await harness.prisma.auditLog.findMany({
+      where: { companyId, action: 'qa.chain_probe' },
+      select: { occurredAt: true },
+    });
+    expect(written).toHaveLength(40);
+    // No two rows share an instant: the order is never left to chance.
+    expect(new Set(written.map((r) => r.occurredAt.getTime())).size).toBe(40);
+
+    const result = await audit.verifyChain(companyId);
+    expect(result.rows).toBeGreaterThanOrEqual(40);
+    expect(result.brokenAt).toBeNull();
+  });
+
+  it('prepares the months ahead itself, as the API’s own database role', async () => {
+    const partitions = harness.app.get(AuditPartitionService);
+    const name = (d: Date) => `audit_log_${d.toISOString().slice(0, 7).replace('-', '_')}`;
+    const exists = async (partition: string) =>
+      (
+        await harness.prisma.$queryRaw<Array<{ n: bigint }>>`
+          SELECT count(*) AS n FROM pg_class WHERE relname = ${partition}`
+      )[0]!.n === 1n;
+
+    // Three years on: far past anything the hardening script prepared.
+    const later = new Date(Date.UTC(new Date().getUTCFullYear() + 3, 5, 15));
+    const expected = [0, 1, 2, 3].map((m) =>
+      name(new Date(Date.UTC(later.getUTCFullYear(), later.getUTCMonth() + m, 1))),
+    );
+    for (const partition of expected) expect(await exists(partition)).toBe(false);
+
+    await partitions.ensure(later);
+    await partitions.ensure(later); // Idempotent.
+
+    for (const partition of expected) {
+      expect(await exists(partition)).toBe(true);
+      // A partition read directly must be as closed as the parent.
+      const [rls] = await harness.prisma.$queryRaw<
+        Array<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>
+      >`SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = ${partition}`;
+      expect(rls).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+      await harness.prisma.$executeRawUnsafe(`DROP TABLE "${partition}"`);
+    }
+  });
+
+  it('notices a row removed from the middle of the chain', async () => {
+    const audit = harness.app.get(AuditService);
+    const companyId = world.companyB.id;
+    for (const i of [1, 2, 3]) {
+      await audit.recordForCompany(companyId, {
+        action: 'qa.chain_probe',
+        resourceType: 'qa',
+        after: { i },
+      });
+    }
+    expect((await audit.verifyChain(companyId)).brokenAt).toBeNull();
+
+    const rows = await harness.prisma.auditLog.findMany({
+      where: { companyId, action: 'qa.chain_probe' },
+      orderBy: { occurredAt: 'asc' },
+      select: { id: true, occurredAt: true },
+    });
+    // Only the table's owner can do this at all; the application roles cannot.
+    await harness.prisma.$executeRawUnsafe(
+      'ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_update',
+    );
+    try {
+      await harness.prisma.auditLog.deleteMany({ where: { id: rows[1]!.id } });
+    } finally {
+      await harness.prisma.$executeRawUnsafe(
+        'ALTER TABLE audit_log ENABLE TRIGGER audit_log_no_update',
+      );
+    }
+    expect((await audit.verifyChain(companyId)).brokenAt).toBe(rows[2]!.id);
   });
 });

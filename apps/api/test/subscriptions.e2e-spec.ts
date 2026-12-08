@@ -374,6 +374,33 @@ describe('subscriptions', () => {
       expect((await usage()).MAX_EMPLOYEES.used).toBe(5);
     });
 
+    it('counts bringing a terminated employee back as adding one', async () => {
+      // Continues from the test above: STARTER, five of five.
+      const patch = (id: string, status: string) =>
+        request(http)
+          .patch(api(`employees/${id}`))
+          .set('Authorization', `Bearer ${ownerA}`)
+          .send({ status });
+      const list = await as(ownerA).get(api('employees?limit=100')).expect(200);
+      const first = (list.body.data.items as Array<{ id: string; status: string }>).find(
+        (e) => e.status !== 'TERMINATED',
+      )!;
+
+      // Terminating frees a seat, and the seat can be filled…
+      await patch(first.id, 'TERMINATED').expect(200);
+      await as(ownerA)
+        .post(api('employees'), { displayName: `Replacement ${unique++}` })
+        .expect(201);
+
+      // …but the terminated one cannot then come back as a sixth.
+      const res = await patch(first.id, 'ACTIVE').expect(403);
+      expect(res.body.error).toMatchObject({
+        code: 'PLAN_LIMIT_EXCEEDED',
+        details: { limit: 'MAX_EMPLOYEES', max: 5, current: 5 },
+      });
+      expect((await usage()).MAX_EMPLOYEES.used).toBe(5);
+    });
+
     it('lets exactly as many concurrent creates through as the limit has room for', async () => {
       await onPlan(world.companyA.id, 'PRO');
       const { MAX_CUSTOMERS } = await usage();
@@ -622,6 +649,120 @@ describe('subscriptions', () => {
         .subscription;
       expect(sub).toMatchObject({ status: 'ACTIVE', readOnly: false });
       await newCustomer(ownerB, companyId).expect(201);
+    });
+
+    /** Company B, expired because an invoice went unpaid through its grace period. */
+    async function clearInvoices(companyId: string) {
+      await harness.prisma.subscriptionPayment.deleteMany({ where: { companyId } });
+      await harness.prisma.subscriptionInvoice.deleteMany({ where: { companyId } });
+    }
+
+    async function expiredForNonPayment() {
+      const companyId = world.companyB.id;
+      await clearInvoices(companyId);
+      await onPlan(companyId, 'STARTER', { currentPeriodEnd: new Date(Date.now() - 60_000) });
+      await as(billingOperator).post('/api/v1/platform/subscriptions/sweep').expect(200);
+      const unpaid = await harness.prisma.subscriptionInvoice.findFirstOrThrow({
+        where: { companyId, status: 'OPEN' },
+      });
+      await harness.prisma.subscriptionInvoice.update({
+        where: { id: unpaid.id },
+        data: { dueAt: new Date(Date.now() - 20 * 86_400_000) },
+      });
+      // Past due with the grace already over, then written down as expired.
+      await as(billingOperator).post('/api/v1/platform/subscriptions/sweep').expect(200);
+      await as(billingOperator).post('/api/v1/platform/subscriptions/sweep').expect(200);
+      refresh(companyId);
+      const stored = await harness.prisma.subscription.findUniqueOrThrow({ where: { companyId } });
+      expect(stored.status).toBe('EXPIRED');
+      return { companyId, unpaid };
+    }
+
+    const statusOf = async (companyId: string) =>
+      (await harness.prisma.subscription.findUniqueOrThrow({ where: { companyId } })).status;
+    const openInvoices = (companyId: string) =>
+      harness.prisma.subscriptionInvoice.findMany({ where: { companyId, status: 'OPEN' } });
+
+    it('does not hand out another unpaid period for re-selecting a plan', async () => {
+      const { companyId, unpaid } = await expiredForNonPayment();
+
+      // The same plan, a different plan, reactivate — and round again. None of
+      // them is a way back in without paying.
+      for (const attempt of [
+        () => as(ownerB).post(api('subscription/change-plan', companyId), { planKey: 'STARTER' }),
+        () => as(ownerB).post(api('subscription/change-plan', companyId), { planKey: 'PRO' }),
+        () => as(ownerB).post(api('subscription/reactivate', companyId)),
+        () => as(ownerB).post(api('subscription/change-plan', companyId), { planKey: 'STARTER' }),
+      ]) {
+        const res = await attempt().expect(200);
+        expect(res.body.data.subscription).toMatchObject({ status: 'EXPIRED', readOnly: true });
+        refresh(companyId);
+        await newCustomer(ownerB, companyId).expect(402);
+        // Exactly one invoice to pay, and it is due now.
+        const open = await openInvoices(companyId);
+        expect(open).toHaveLength(1);
+        expect(open[0]!.dueAt!.getTime()).toBeLessThanOrEqual(Date.now());
+      }
+      expect(
+        (await harness.prisma.subscriptionInvoice.findUniqueOrThrow({ where: { id: unpaid.id } }))
+          .status,
+      ).toBe('VOID');
+
+      // Paying it is what restores access — and it stays restored.
+      const [invoice] = await openInvoices(companyId);
+      await as(billingOperator)
+        .post(`/api/v1/platform/companies/${companyId}/billing/${invoice!.id}/mark-paid`, {
+          reference: 'BANK-PAID',
+        })
+        .expect(200);
+      expect(await statusOf(companyId)).toBe('ACTIVE');
+      await as(billingOperator).post('/api/v1/platform/subscriptions/sweep').expect(200);
+      expect(await statusOf(companyId)).toBe('ACTIVE');
+      refresh(companyId);
+      await newCustomer(ownerB, companyId).expect(201);
+    });
+
+    it('keeps an operator extension in force past the next sweep', async () => {
+      const { companyId } = await expiredForNonPayment();
+      await as(billingOperator)
+        .post(`/api/v1/platform/companies/${companyId}/subscription/extend`, {
+          days: 10,
+          reason: 'Agreed a later payment date',
+        })
+        .expect(200);
+      // The overdue invoice used to drag it straight back to expired.
+      await as(billingOperator).post('/api/v1/platform/subscriptions/sweep').expect(200);
+      expect(await statusOf(companyId)).toBe('ACTIVE');
+      refresh(companyId);
+      await newCustomer(ownerB, companyId).expect(201);
+    });
+
+    it('does not let cancelling while past due run to the end of the unpaid period', async () => {
+      const companyId = world.companyB.id;
+      const graceEndsAt = new Date(Date.now() + 2 * 86_400_000);
+      await onPlan(companyId, 'STARTER', { status: 'PAST_DUE', graceEndsAt });
+      refresh(companyId);
+      await as(ownerB).post(api('subscription/cancel', companyId), { reason: 'Leaving' }).expect(200);
+      const stored = await harness.prisma.subscription.findUniqueOrThrow({ where: { companyId } });
+      expect(stored.status).toBe('CANCELLED');
+      expect(stored.currentPeriodEnd.getTime()).toBe(graceEndsAt.getTime());
+    });
+
+    it('still lets a company that owes nothing pick a plan on the usual terms', async () => {
+      const companyId = world.companyB.id;
+      await clearInvoices(companyId);
+      // An ended trial: expired, but nothing was ever invoiced.
+      await onPlan(companyId, 'STARTER', {
+        status: 'TRIAL',
+        trialEndsAt: new Date(Date.now() - 60_000),
+      });
+      refresh(companyId);
+      const res = await as(ownerB)
+        .post(api('subscription/change-plan', companyId), { planKey: 'STARTER' })
+        .expect(200);
+      expect(res.body.data.subscription).toMatchObject({ status: 'ACTIVE', readOnly: false });
+      const [invoice] = await openInvoices(companyId);
+      expect(invoice!.dueAt!.getTime()).toBeGreaterThan(Date.now());
     });
 
     it('keeps platform operations away from company users, and company ones from operators', async () => {

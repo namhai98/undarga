@@ -505,6 +505,116 @@ describe('online payments', () => {
       ).toBe(0);
     });
 
+    it('answers a retried refund from the first one instead of refunding twice', async () => {
+      const { transactionId } = await paidAppointment(1_000_000n);
+      const idempotencyKey = key();
+      const send = () =>
+        as(ownerA).post(`/payments/${transactionId}/refund`, {
+          amountMinor: '400000',
+          reason: 'Response was lost, sent again',
+          idempotencyKey,
+        });
+
+      const spy = jest.spyOn(mock, 'refundPayment');
+      const first = await send().expect(200);
+      const second = await send().expect(200);
+      expect(second.body.data.refundedMinor).toBe(first.body.data.refundedMinor);
+      expect(second.body.data.refundedMinor).toBe('400000');
+      // The provider was asked once.
+      expect(spy).toHaveBeenCalledTimes(1);
+      spy.mockRestore();
+
+      const tx = await harness.prisma.paymentTransaction.findUniqueOrThrow({
+        where: { id: transactionId },
+      });
+      expect(await harness.prisma.refund.count({ where: { paymentId: tx.paymentId! } })).toBe(1);
+
+      // A different key is a different refund.
+      await as(ownerA)
+        .post(`/payments/${transactionId}/refund`, {
+          amountMinor: '100000',
+          reason: 'A second, separate refund',
+          idempotencyKey: key(),
+        })
+        .expect(200);
+      expect(await harness.prisma.refund.count({ where: { paymentId: tx.paymentId! } })).toBe(2);
+    });
+
+    it('books a refund the provider made but never confirmed, once it reads the state back', async () => {
+      const { transactionId } = await paidAppointment();
+      const real = mock.refundPayment.bind(mock);
+      const spy = jest.spyOn(mock, 'refundPayment').mockImplementationOnce(async (request) => {
+        await real(request); // the money goes back…
+        throw new Error('socket hang up'); // …and the answer never arrives
+      });
+
+      const res = await as(ownerA)
+        .post(`/payments/${transactionId}/refund`, { reason: 'Timed out at the provider' })
+        .expect(200);
+      spy.mockRestore();
+      expect(res.body.data).toMatchObject({ status: 'REFUNDED', refundedMinor: '1000000' });
+
+      const tx = await harness.prisma.paymentTransaction.findUniqueOrThrow({
+        where: { id: transactionId },
+      });
+      const refunds = await harness.prisma.refund.findMany({ where: { paymentId: tx.paymentId! } });
+      expect(refunds).toHaveLength(1);
+      expect(refunds[0]).toMatchObject({ status: 'SUCCEEDED', amountMinor: 1_000_000n });
+      expect(
+        await harness.prisma.ledgerEntry.count({ where: { refundId: refunds[0]!.id } }),
+      ).toBe(2);
+    });
+
+    it('holds an unanswered refund in flight instead of calling it declined', async () => {
+      const { transactionId } = await paidAppointment();
+      const spy = jest
+        .spyOn(mock, 'refundPayment')
+        .mockRejectedValueOnce(new Error('timeout')); // nothing happened at the provider
+
+      const res = await as(ownerA)
+        .post(`/payments/${transactionId}/refund`, { reason: 'No answer' })
+        .expect(502);
+      expect(res.body.error.message).toMatch(/did not confirm/i);
+      spy.mockRestore();
+
+      const tx = await harness.prisma.paymentTransaction.findUniqueOrThrow({
+        where: { id: transactionId },
+      });
+      const paymentId = tx.paymentId!;
+      const held = await harness.prisma.refund.findFirstOrThrow({ where: { paymentId } });
+      // Not FAILED: nobody knows yet, and the books have not moved.
+      expect(held.status).toBe('PENDING');
+      expect(
+        (await harness.prisma.payment.findUniqueOrThrow({ where: { id: paymentId } })).refundedMinor,
+      ).toBe(0n);
+
+      // While it is unresolved the amount is reserved: no cash refund on top,
+      // and no second trip to the provider.
+      const cash = await as(ownerA).post(`/companies/${world.companyA.id}/payments/${paymentId}/refund`, {
+        reason: 'Hand it back in cash',
+        destination: 'CASH',
+      });
+      expect(cash.status).toBe(400);
+      await as(ownerA)
+        .post(`/payments/${transactionId}/refund`, { reason: 'Try again straight away' })
+        .expect(400);
+
+      // Later, the provider still shows the payment as paid: it did not happen.
+      await harness.prisma.refund.update({
+        where: { id: held.id },
+        data: { createdAt: new Date(Date.now() - 20 * 60_000) },
+      });
+      const retried = await as(ownerA)
+        .post(`/payments/${transactionId}/refund`, { reason: 'Try again later' })
+        .expect(200);
+      expect(retried.body.data.refundedMinor).toBe('1000000');
+      const all = await harness.prisma.refund.findMany({
+        where: { paymentId },
+        orderBy: { createdAt: 'asc' },
+      });
+      expect(all.map((r) => r.status)).toEqual(['FAILED', 'SUCCEEDED']);
+    });
+
     it('refuses a refund to someone without payment:refund', async () => {
       const { transactionId } = await paidAppointment();
       const receptionist = await member('RECEPTIONIST');
@@ -694,6 +804,47 @@ describe('online payments', () => {
 
       // A company token cannot reach the platform route.
       await as(ownerB).post(`/platform/payments/${id}/refund`, { reason: 'Nope' }).expect(401);
+    });
+
+    it('keeps a subscription refund reserved when the provider never answers, then settles it from the provider’s record', async () => {
+      const invoice = await openInvoice('ACTIVE');
+      const started = await payInvoice(invoice.id).expect(201);
+      const id = started.body.data.id as string;
+      await pay(id);
+      const operator = await harness.platformToken(world.weakOperator.email);
+      const refund = () =>
+        as(operator).post(`/platform/payments/${id}/refund`, { reason: 'Refund, no answer' });
+      const row = () => harness.prisma.paymentTransaction.findUniqueOrThrow({ where: { id } });
+
+      // The refund goes through at the provider, the response is lost, and the
+      // provider cannot be read back either.
+      const real = mock.refundPayment.bind(mock);
+      const refundSpy = jest.spyOn(mock, 'refundPayment').mockImplementationOnce(async (r) => {
+        await real(r);
+        throw new Error('timeout');
+      });
+      const readSpy = jest.spyOn(mock, 'getPayment').mockRejectedValueOnce(new Error('timeout'));
+      const first = await refund().expect(502);
+      expect(first.body.error.message).toMatch(/did not confirm/i);
+      refundSpy.mockRestore();
+      readSpy.mockRestore();
+
+      // Not released: the amount stays held, so a second click cannot refund again.
+      expect(await row()).toMatchObject({ status: 'SUCCEEDED' });
+      expect((await row()).refundedMinor).toBe((await row()).amountMinor);
+      const again = jest.spyOn(mock, 'refundPayment');
+      await refund().expect(400);
+      expect(again).not.toHaveBeenCalled();
+
+      // A few minutes on, the provider's record settles it — without refunding twice.
+      await harness.prisma.paymentTransaction.update({
+        where: { id },
+        data: { lastCheckedAt: new Date(Date.now() - 5 * 60_000) },
+      });
+      await refund().expect(400); // already refunded: nothing left to do
+      expect(again).not.toHaveBeenCalled();
+      again.mockRestore();
+      expect((await row()).status).toBe('REFUNDED');
     });
 
     it('refuses to pay an invoice that is not open', async () => {

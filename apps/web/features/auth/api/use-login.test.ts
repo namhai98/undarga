@@ -20,6 +20,13 @@ describe('isSafeReturnPath', () => {
     // Protocol-relative: browsers treat this as absolute.
     ['//evil.example', false],
     ['///evil.example', false],
+    // Read as `//evil.example` by the URL parser: a backslash is a slash, and
+    // tabs and newlines are stripped before parsing.
+    ['/\\evil.example', false],
+    ['/\\/evil.example', false],
+    ['/\t/evil.example', false],
+    ['/\n/evil.example', false],
+    ['/\r\n/evil.example', false],
     ['javascript:alert(1)', false],
     ['dashboard', false],
     ['', false],

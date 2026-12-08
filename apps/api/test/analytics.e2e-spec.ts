@@ -497,6 +497,69 @@ describe('analytics and notifications', () => {
       expect(BigInt(res.body.data.totals.collectedMinor)).toBeGreaterThanOrEqual(90_000n);
     });
 
+    it('counts a refund on the day it was made, not the day of the payment', async () => {
+      const appointmentId = await makeAppointment({ totalMinor: 60_000n });
+      const payment = await request(http)
+        .post(url('payments'))
+        .set('Authorization', `Bearer ${ownerA}`)
+        .send({ appointmentId, amountMinor: '60000', method: 'CASH' })
+        .expect(201);
+      const paymentId = payment.body.data.id as string;
+
+      // Taken ten days ago…
+      const takenAt = new Date(Date.now() - 10 * 86_400_000);
+      await harness.prisma.payment.update({ where: { id: paymentId }, data: { createdAt: takenAt } });
+      const takenDay = takenAt.toLocaleDateString('en-CA', { timeZone: 'Asia/Ulaanbaatar' });
+
+      const revenue = async (day: string) =>
+        (
+          await request(http)
+            .get(url(`reports/revenue?from=${day}&to=${day}`))
+            .set('Authorization', `Bearer ${ownerA}`)
+            .expect(200)
+        ).body.data.totals as { collectedMinor: string; refundedMinor: string };
+      const methods = async (day: string) =>
+        (
+          await request(http)
+            .get(url(`reports/payment-methods?from=${day}&to=${day}`))
+            .set('Authorization', `Bearer ${ownerA}`)
+            .expect(200)
+        ).body.data.totals as { refundedMinor: string };
+      const dashboard = async () =>
+        (
+          await request(http)
+            .get(url(`dashboard?date=${TODAY}`))
+            .set('Authorization', `Bearer ${ownerA}`)
+            .expect(200)
+        ).body.data.revenue as { collectedMinor: string; refundedMinor: string };
+
+      const before = {
+        then: await revenue(takenDay),
+        today: await revenue(TODAY),
+        methods: await methods(TODAY),
+        dashboard: await dashboard(),
+      };
+
+      // …and refunded today.
+      await request(http)
+        .post(url(`payments/${paymentId}/refund`))
+        .set('Authorization', `Bearer ${ownerA}`)
+        .send({ amountMinor: '25000', reason: 'Refunded ten days later' })
+        .expect(200);
+
+      const delta = (a: string, b: string) => BigInt(a) - BigInt(b);
+      // The closed day is untouched.
+      const then = await revenue(takenDay);
+      expect(then).toEqual(before.then);
+      expect(BigInt(then.collectedMinor)).toBeGreaterThanOrEqual(60_000n);
+      // Today carries the refund, in every view of it.
+      const today = await revenue(TODAY);
+      expect(delta(today.refundedMinor, before.today.refundedMinor)).toBe(25_000n);
+      expect(today.collectedMinor).toBe(before.today.collectedMinor);
+      expect(delta((await methods(TODAY)).refundedMinor, before.methods.refundedMinor)).toBe(25_000n);
+      expect(delta((await dashboard()).refundedMinor, before.dashboard.refundedMinor)).toBe(25_000n);
+    });
+
     it('payment methods, with fees separated from what was taken', async () => {
       const appointmentId = await makeAppointment({ totalMinor: 70_000n });
       await request(http)

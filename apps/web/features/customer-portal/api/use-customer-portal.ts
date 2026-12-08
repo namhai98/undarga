@@ -61,7 +61,8 @@ export function useRequestCode(slug: string) {
 export function useVerifyCode(slug: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ email, code }: { email: string; code: string }) => customerApiClient.verify(slug, email, code),
+    mutationFn: ({ email, code, phone }: { email: string; code: string; phone?: string }) =>
+      customerApiClient.verify(slug, email, code, phone),
     // Nothing from a previous visitor on this device survives a new sign-in.
     onMutate: () => queryClient.removeQueries({ queryKey: portalKeys.all(slug) }),
   });

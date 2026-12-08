@@ -2149,6 +2149,11 @@ model CompanyCustomer {
   firstName String    @map("first_name") @db.VarChar(96)
   lastName  String?   @map("last_name") @db.VarChar(96)
   email     String?   @db.Citext
+  /// When the person last proved control of `email` with a code sent to it.
+  emailVerifiedAt       DateTime? @map("email_verified_at") @db.Timestamptz(3)
+  /// The email was typed by an anonymous online booker and is unproven: the
+  /// first portal sign-in must also confirm the phone number on the record.
+  emailOwnershipPending Boolean   @default(false) @map("email_ownership_pending")
   phone     String?   @db.VarChar(32)
   birthDate DateTime? @map("birth_date") @db.Date
   gender    String?   @db.VarChar(24)
@@ -2361,6 +2366,9 @@ model Appointment {
   cancellationReason   String?    @map("cancellation_reason") @db.VarChar(512)
   cancellationFeeMinor BigInt     @default(0) @map("cancellation_fee_minor")
 
+  /// Client-chosen key that makes a retried booking request the same booking.
+  idempotencyKey String? @map("idempotency_key") @db.VarChar(64)
+
   /// Reschedule is cancel-and-create, never an in-place time change.
   rescheduledFromId String? @map("rescheduled_from_id") @db.Uuid
 
@@ -2399,6 +2407,7 @@ model Appointment {
   reminders            AppointmentReminder[]
 
   @@unique([companyId, appointmentNumber])
+  @@unique([companyId, idempotencyKey])
   @@unique([companyId, id])
   @@index([companyId, branchId, startsAt])
   /// Reports over a date range with no branch filter.
@@ -2628,6 +2637,10 @@ model Refund {
   status       RefundStatus      @default(PENDING)
   reason       String            @db.VarChar(512)
 
+  /// The caller's key for this refund. A retry with the same key is answered
+  /// from this row instead of refunding again. NULLs never collide.
+  idempotencyKey String? @map("idempotency_key") @db.VarChar(128)
+
   providerRefundId String? @map("provider_refund_id") @db.VarChar(128)
   /// Set when destination = GIFT_CARD.
   issuedGiftCardId String? @map("issued_gift_card_id") @db.Uuid
@@ -2646,6 +2659,7 @@ model Refund {
   ledgerEntries LedgerEntry[]
 
   @@unique([companyId, id])
+  @@unique([companyId, paymentId, idempotencyKey])
   @@index([companyId, paymentId])
   @@index([companyId, status])
   @@map("refund")

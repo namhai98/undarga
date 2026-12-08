@@ -22,6 +22,11 @@ export const verifyCodeSchema = z
       .string()
       .trim()
       .regex(/^\d{6}$/, 'Enter the 6-digit code.'),
+    /**
+     * The phone number the booking was made with. Only asked for the first
+     * time someone signs in to a record whose email nobody has proved.
+     */
+    phone: z.string().trim().min(4).max(32).optional(),
   })
   .strict();
 export type VerifyCodeDto = z.infer<typeof verifyCodeSchema>;

@@ -5,6 +5,7 @@ import { useReducer, useState, type ReactNode } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
+import { useAttemptKey } from '@/hooks/use-attempt-key';
 import { ApiError, ApiNetworkError } from '@/services/api-error';
 import type { PublicCompany } from '@/services/public-booking.service';
 import { PromotionCodeField } from '@/components/promotion-code-field';
@@ -97,7 +98,10 @@ function Flow({ slug, company }: { slug: string; company: PublicCompany }) {
   );
   const [serverErrors, setServerErrors] = useState<FieldErrors>({});
   const [failure, setFailure] = useState<string | null>(null);
+  // The request went out and no answer came back: it may have been booked.
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const create = useCreatePublicBooking(slug);
+  const attemptKey = useAttemptKey();
   const previewPromotion = usePreviewPublicPromotion(slug);
   // A code is only sent for the basket it was previewed against; `promoRound`
   // remounts the field after the server turns a code down at booking time.
@@ -122,8 +126,13 @@ function Flow({ slug, company }: { slug: string; company: PublicCompany }) {
     if (!state.branchId || !state.service || !state.slot) return;
     setServerErrors({});
     setFailure(null);
+    setUnconfirmed(false);
+    // The same time for the same service is the same booking, however many
+    // times the button is pressed or the request is retried.
+    const idempotencyKey = attemptKey(`${basket}|${state.slot.startAt}`);
     try {
       const confirmation = await create.mutateAsync({
+        ...(idempotencyKey ? { idempotencyKey } : {}),
         branchId: state.branchId,
         serviceId: state.service.id,
         ...(state.employeeId ? { employeeId: state.employeeId } : {}),
@@ -199,13 +208,20 @@ function Flow({ slug, company }: { slug: string; company: PublicCompany }) {
         return;
       }
     }
-    setFailure(
-      error instanceof ApiNetworkError
-        ? t(
-            'We couldn’t reach the booking service. Check your connection — you have not been booked.',
-          )
-        : t('Something went wrong and you have not been booked. Please try again.'),
-    );
+    // No answer is not a "no": the request may have arrived and the reply been
+    // lost. Saying "you have not been booked" could send the visitor off to
+    // book elsewhere while holding this time. Confirming again is safe — the
+    // request carries the same key, so it cannot book twice.
+    if (error instanceof ApiNetworkError) {
+      setUnconfirmed(true);
+      setFailure(
+        t(
+          'We couldn’t reach the booking service, so we can’t tell whether your booking went through. Check your connection and confirm again — you will not be booked twice.',
+        ),
+      );
+      return;
+    }
+    setFailure(t('Something went wrong and you have not been booked. Please try again.'));
   };
 
   return (
@@ -279,7 +295,7 @@ function Flow({ slug, company }: { slug: string; company: PublicCompany }) {
 
             {failure ? (
               <Alert variant="destructive" role="alert">
-                <AlertTitle>{t('Not booked')}</AlertTitle>
+                <AlertTitle>{unconfirmed ? t('Booking not confirmed') : t('Not booked')}</AlertTitle>
                 <AlertDescription>{failure}</AlertDescription>
               </Alert>
             ) : null}

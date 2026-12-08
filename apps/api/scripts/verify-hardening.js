@@ -14,6 +14,8 @@
  *      `tables_missing_rls` view the hardening script uses, so the two cross-check.)
  *   3. The platform-only tables refuse tenant connections.
  *   4. The tenant role cannot bypass RLS; neither application role is a superuser.
+ *   5. No view lets the tenant role read as the view's owner.
+ *   6. The audit log has partitions for this month and the next two.
  *
  * Exits 1 listing every failure; prints a one-line summary on success.
  */
@@ -33,6 +35,22 @@ const PLATFORM_ONLY_TABLES = [
 ];
 
 const APP_ROLES = ['app_tenant', 'app_platform'];
+
+/**
+ * Global identity tables a tenant connection may read ONLY these columns of.
+ * Anything else — password hashes, MFA secrets, lockout state, and any column
+ * added later and not listed here — must be unreadable to app_tenant.
+ */
+const TENANT_READABLE_COLUMNS = {
+  user_account: [
+    'id', 'email', 'full_name', 'phone', 'locale', 'status', 'email_verified_at',
+    'created_at', 'updated_at', 'deleted_at',
+  ],
+  customer_identity: [
+    'id', 'email', 'phone', 'full_name', 'locale', 'status', 'email_verified_at',
+    'phone_verified_at', 'created_at', 'updated_at',
+  ],
+};
 
 async function main() {
   const url =
@@ -122,6 +140,79 @@ async function main() {
       }
     }
 
+    // 5. No view hands the tenant role another company's rows. A view without
+    //    security_invoker reads as its owner, which skips row-level security.
+    const views = await client.query(
+      `SELECT c.relname AS view_name
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('v', 'm')
+          AND c.relname <> 'tables_missing_rls'
+          AND has_table_privilege('app_tenant', c.oid, 'SELECT')
+          AND NOT COALESCE(
+                (SELECT option_value = 'true'
+                   FROM pg_options_to_table(c.reloptions)
+                  WHERE option_name = 'security_invoker'),
+                false)`,
+    );
+    for (const row of views.rows) {
+      failures.push(`view ${row.view_name} is readable by app_tenant without security_invoker`);
+    }
+
+    // 6. The audit log has somewhere to put next month's rows. A row for a
+    //    month without a partition is rejected, and the audit writer does not
+    //    fail the request it is recording — the trail just stops.
+    const partitions = await client.query(
+      `SELECT m::date AS month
+         FROM generate_series(date_trunc('month', CURRENT_DATE),
+                              date_trunc('month', CURRENT_DATE) + interval '2 months',
+                              interval '1 month') AS m
+        WHERE NOT EXISTS (
+          SELECT 1 FROM pg_class c
+            JOIN pg_inherits i ON i.inhrelid = c.oid
+            JOIN pg_class p ON p.oid = i.inhparent AND p.relname = 'audit_log'
+           WHERE c.relname = 'audit_log_' || to_char(m, 'YYYY_MM'))`,
+    );
+    for (const row of partitions.rows) {
+      failures.push(
+        `audit_log has no partition for ${new Date(row.month).toISOString().slice(0, 7)}`,
+      );
+    }
+
+    // 7. Least privilege on the global identity tables: app_tenant holds no
+    //    table-level privilege, cannot write, and can SELECT only the listed
+    //    columns. A column added to the model later is closed by default; this
+    //    fails if someone opens one (or the blanket grant comes back).
+    for (const [table, allowed] of Object.entries(TENANT_READABLE_COLUMNS)) {
+      const table_privs = await client.query(
+        `SELECT p FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE']) AS p
+          WHERE has_table_privilege('app_tenant', $1, p)`,
+        [table],
+      );
+      for (const row of table_privs.rows) {
+        failures.push(`app_tenant holds table-level ${row.p} on ${table}`);
+      }
+      const columns = await client.query(
+        `SELECT a.attname AS name,
+                has_column_privilege('app_tenant', a.attrelid, a.attnum, 'SELECT') AS can_select,
+                has_column_privilege('app_tenant', a.attrelid, a.attnum, 'INSERT')
+                  OR has_column_privilege('app_tenant', a.attrelid, a.attnum, 'UPDATE') AS can_write
+           FROM pg_attribute a
+          WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped`,
+        [table],
+      );
+      for (const column of columns.rows) {
+        if (column.can_write) failures.push(`app_tenant can write ${table}.${column.name}`);
+        if (column.can_select && !allowed.includes(column.name)) {
+          failures.push(`app_tenant can read ${table}.${column.name}`);
+        }
+        if (!column.can_select && allowed.includes(column.name)) {
+          failures.push(`app_tenant cannot read ${table}.${column.name}, which the app displays`);
+        }
+      }
+    }
+
     if (failures.length > 0) {
       console.error(`Hardening verification FAILED (${failures.length}):`);
       failures.forEach((f) => console.error(`  - ${f}`));
@@ -130,7 +221,8 @@ async function main() {
     console.log(
       `Hardening verified: ${EXCLUSION_CONSTRAINTS.length} exclusion constraints, ` +
         `RLS forced with policies on ${tenant.rows.length} company-owned tables, ` +
-        `${PLATFORM_ONLY_TABLES.length} platform tables closed, app_tenant bound by RLS.`,
+        `${PLATFORM_ONLY_TABLES.length} platform tables closed, credential columns closed to ` +
+        `app_tenant, app_tenant bound by RLS.`,
     );
   } finally {
     await client.end();

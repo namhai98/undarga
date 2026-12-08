@@ -7,6 +7,7 @@ import { IdentityRepository } from './identity.repository';
 import { PasswordService } from './password.service';
 import type { PlatformMfaService } from './platform-mfa.service';
 import { SessionDenyList } from './session-deny-list';
+import type { LoginAttemptsService } from './login-attempts.service';
 import { TokenHashService } from './token-hash.service';
 import { TokenService } from './token.service';
 
@@ -97,6 +98,11 @@ describe('AuthService.refreshStaff — active company', () => {
       { auth: { refreshTokenTtlDays: 30 } } as unknown as AppConfig,
       { recordAs } as unknown as AuditService,
       {} as PlatformMfaService,
+      {
+        assertAllowed: jest.fn(),
+        recordFailure: jest.fn(),
+        recordSuccess: jest.fn(),
+      } as unknown as LoginAttemptsService,
     );
   });
 

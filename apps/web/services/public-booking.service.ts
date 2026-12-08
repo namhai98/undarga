@@ -91,6 +91,8 @@ export interface PublicBookingInput {
   note?: string;
   /** Re-checked and priced by the server; the booking fails if it no longer applies. */
   promotionCode?: string;
+  /** Makes a retried request the same booking. */
+  idempotencyKey?: string;
 }
 
 /** A code checked against a basket. Never shows the customer anything internal. */

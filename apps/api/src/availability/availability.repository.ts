@@ -30,11 +30,10 @@ export class AvailabilityRepository {
    * How far either side of the day to scan for bookings and time off. A booked
    * appointment just outside the day can still reach into it once its buffers
    * are counted; a generous fixed margin catches that without arithmetic in
-   * SQL. No sane buffer is hours long — if one were, availability would be
-   * slightly optimistic and the Appointment Engine's constraint would still
-   * catch the clash (the endpoint is advisory).
+   * SQL. It covers the longest buffer a service may have (480 minutes,
+   * catalog.dto), so a slot is never offered against a buffer it cannot see.
    */
-  private static readonly SCAN_MARGIN_MS = 6 * 60 * 60 * 1000;
+  private static readonly SCAN_MARGIN_MS = 8 * 60 * 60 * 1000;
 
   constructor(
     private readonly db: TenantPrismaService,

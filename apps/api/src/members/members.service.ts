@@ -281,6 +281,13 @@ export class MembersService {
   async deleteRole(key: string): Promise<void> {
     const id = await this.inCompany(async (tx, companyId) => {
       const role = await this.customRole(tx, companyId, key);
+      // Same rule as updateRole: a role carrying permissions the actor lacks
+      // is not theirs to take away either.
+      const current = await tx.companyRolePermission.findMany({
+        where: { companyId, roleId: role.id },
+        select: { permissionKey: true },
+      });
+      this.assertHolds(current.map((c) => c.permissionKey));
       const [members, invitations] = await Promise.all([
         tx.companyUserRole.count({
           where: { companyId, roleId: role.id, companyUser: { deletedAt: null } },

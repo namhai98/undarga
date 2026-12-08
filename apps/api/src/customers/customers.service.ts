@@ -208,11 +208,31 @@ export class CustomersService {
         customerId,
       );
 
+      // The email is the portal sign-in address. Changing it moves access to
+      // whoever holds the new address: the old holder's identity is unlinked
+      // (which fails their access token on its next use) and their refresh
+      // sessions are ended, or they would keep reading this record for as long
+      // as the cookie kept rotating.
+      const emailChanged =
+        input.email !== undefined &&
+        (input.email ?? '').toLowerCase() !== (before.email ?? '').toLowerCase();
+
       const { birthDate, ...rest } = input;
       const data: Prisma.CompanyCustomerUncheckedUpdateManyInput = {
         ...rest,
         ...(birthDate !== undefined ? { birthDate: birthDate ? new Date(birthDate) : null } : {}),
+        // Staff vouch for an address they type; it is simply not yet proved.
+        ...(emailChanged
+          ? { customerIdentityId: null, emailVerifiedAt: null, emailOwnershipPending: false }
+          : {}),
       };
+
+      if (emailChanged) {
+        await tx.customerSession.updateMany({
+          where: { companyId, companyCustomerId: customerId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
 
       try {
         const { count } = await tx.companyCustomer.updateMany({
@@ -404,18 +424,40 @@ export class CustomersService {
         // A returning customer never counts; only a new one does.
         await this.entitlements.assertCanAdd(tx, companyId, 'CUSTOMER');
 
+        // The typed email may already be another record's sign-in address.
+        // Typing it proves nothing, so the booking is NOT attached to that
+        // record (its owner would see a stranger's booking in their portal,
+        // and the stranger's booking would ride on their history). The new
+        // record is kept without an email, and staff are told what was typed.
+        const emailTaken = input.email
+          ? await tx.companyCustomer.findFirst({
+              where: { companyId, deletedAt: null, email: input.email },
+              select: { id: true },
+            })
+          : null;
+        const email = emailTaken ? null : (input.email ?? null);
+
         const created = await tx.companyCustomer.create({
           data: {
             companyId,
             firstName: input.firstName,
             lastName: input.lastName ?? null,
             phone: input.phone,
-            email: input.email ?? null,
+            email,
+            // Typed by an anonymous visitor: unproven until they sign in to
+            // the portal with a code AND this record's phone number.
+            emailOwnershipPending: Boolean(email),
             source: 'ONLINE',
           },
           select: { id: true, status: true },
         });
-        return { ...created, reused: false, submittedDiffers: null };
+        return {
+          ...created,
+          reused: false,
+          submittedDiffers: emailTaken
+            ? `email ${input.email} (already the address of another customer record; not linked, because it was not verified)`
+            : null,
+        };
       });
 
       if (!result.reused) {
@@ -456,14 +498,10 @@ export class CustomersService {
       phone: true,
       email: true,
     } as const;
-    const byPhone = await tx.companyCustomer.findFirst({
-      where: { companyId, deletedAt: null, phone: contact.phone },
-      select,
-    });
-    if (byPhone || !contact.email) return byPhone;
-
+    // By phone only. A typed email is not a reason to attach a booking to an
+    // existing record: see `findOrCreateForBooking`.
     return tx.companyCustomer.findFirst({
-      where: { companyId, deletedAt: null, email: contact.email },
+      where: { companyId, deletedAt: null, phone: contact.phone },
       select,
     });
   }

@@ -258,8 +258,21 @@ export class NotificationWorkerService {
       select: { id: true, retryCount: true, maxRetries: true },
       take: 100,
     });
+    // The worker died somewhere between claiming the row and recording the
+    // provider's answer — which may be AFTER the provider accepted it. Sending
+    // again could deliver it twice, so this is the same case as a provider
+    // that did not answer: outcome unknown, and a person (or a delivery
+    // receipt) decides. A message lost before the send needs POST …/retry.
     for (const row of stale) {
-      await this.markFailed(row, 'The worker stopped while sending.', true, null, 'SENDING');
+      await this.platformDb.notification.updateMany({
+        where: { id: row.id, status: 'SENDING' },
+        data: {
+          status: 'UNKNOWN',
+          failureReason: 'The worker stopped while sending; it may or may not have been sent.',
+          nextRetryAt: null,
+        },
+      });
+      this.logger.warn(`Notification ${row.id}: outcome unknown (worker stopped while sending).`);
     }
   }
 

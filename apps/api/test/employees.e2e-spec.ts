@@ -551,6 +551,21 @@ describe('employee management', () => {
       expect(res.body.error.code).toBe('PRIVILEGE_ESCALATION_BLOCKED');
     });
 
+    it('requires member:invite as well as employee:write', async () => {
+      // BRANCH_MANAGER holds employee:write but not member:invite.
+      const manager = await memberWithRole(SYSTEM_ROLES.BRANCH_MANAGER);
+      const employee = await makeEmployee();
+
+      const res = await request(http)
+        .post(`${url()}/${employee.id}/account`)
+        .set('Authorization', `Bearer ${manager}`)
+        .send({ email: email(), roleKeys: [SYSTEM_ROLES.EMPLOYEE] })
+        .expect(403);
+
+      expect(res.body.error.code).toBe('PERMISSION_DENIED');
+      expect(JSON.stringify(res.body)).not.toMatch(/token/i);
+    });
+
     it('unlinks without deleting the account or the membership', async () => {
       const employee = await makeEmployee();
       const address = email();

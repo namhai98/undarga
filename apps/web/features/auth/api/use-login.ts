@@ -36,8 +36,19 @@ export function destinationFor(session: { memberships: unknown[] }, next?: strin
  * it as an absolute URL.
  */
 export function isSafeReturnPath(path: string): boolean {
-  return path.startsWith('/') && !path.startsWith('//');
+  if (!path.startsWith('/') || path.startsWith('//')) return false;
+  // Browsers read `\` as `/` and drop tabs and newlines while parsing, so
+  // `/\evil.example` and `/<tab>/evil.example` are both `//evil.example`.
+  // Resolving the way the browser will, against an origin that cannot be the
+  // target, is the only check that sees what the navigation sees.
+  try {
+    return new URL(path, RESOLVE_BASE).origin === RESOLVE_BASE;
+  } catch {
+    return false;
+  }
 }
+
+const RESOLVE_BASE = 'https://return-path.invalid';
 
 export function useLogin(next?: string | null) {
   const router = useRouter();

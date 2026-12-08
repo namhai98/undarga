@@ -237,3 +237,32 @@ procedure against an empty database, API e2e (PostgreSQL 18 with RLS + Redis
 8), web tests, production builds, `pnpm audit --prod` (fails on critical,
 warns on the rest), then — only if all of that passed — the three Docker
 images. It never pushes images and never deploys.
+
+## Production hardening notes (December 2026)
+
+- **Migrations to apply:** `20261208090000_refund_idempotency` and
+  `20261208100000_appointment_idempotency`. Both only add a nullable column and
+  a unique index over it; no table rewrite, no backfill. They are safe to apply
+  while the previous API version is running, and rolling the API back needs no
+  database change. Re-run `apply-hardening.js` after them, then
+  `verify-hardening.js`.
+- **Audit log partitions.** `apply-hardening.js` creates this month's partition
+  and the next twelve. The API extends that window itself, on start and daily
+  (`AuditPartitionService`, through the `SECURITY DEFINER` function
+  `ensure_audit_partition`). `verify-hardening.js` fails when the next two
+  months are not covered. A row for a month without a partition is rejected
+  and — because an audit write never fails the request — silently lost, so an
+  `ERROR` line starting "Could not prepare audit_log partitions" needs action.
+- **Role passwords.** `apply-hardening.js` sets `app_tenant` / `app_platform`
+  passwords from `APP_TENANT_PASSWORD` / `APP_PLATFORM_PASSWORD`. The
+  development defaults are used only against a database on the local machine;
+  against any other host with neither variable set, passwords are left as they
+  are.
+- **The API container does not get the schema owner's credentials.** See the
+  `environment:` block of the `api` service in
+  `infrastructure/docker/compose.production.example.yml`.
+- **Required in production, refused at start otherwise:** `WEB_APP_URL` and
+  `API_PUBLIC_URL` (both `https://`), `TRUST_PROXY` (a hop count, or `false`),
+  and no value still holding a `change-me` / `CHANGE_ME` placeholder.
+- **Request logs** never contain a signed download token
+  (`/files/signed/[redacted]`).

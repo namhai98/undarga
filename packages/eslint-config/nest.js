@@ -67,6 +67,9 @@ module.exports = function nest({ tsconfigRootDir, project = true } = {}) {
         // Writes platform-level rows (company_id NULL), which RLS hides from
         // the tenant connection, and takes an advisory lock for the hash chain.
         'src/audit/audit.service.ts',
+        // Calls ensure_audit_partition() only: DDL through a SECURITY DEFINER
+        // function, no rows read or written.
+        'src/audit/audit-partition.service.ts',
         // `SELECT 1` needs no tenant; the tenant pool would demand one.
         'src/health/health.service.ts',
         // Claims pending work across tenants, then re-enters each one.

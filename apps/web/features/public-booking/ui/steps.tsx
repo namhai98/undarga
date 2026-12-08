@@ -311,7 +311,11 @@ export function TimeStep(props: {
           <div
             role="radiogroup"
             aria-label={t('Available times')}
-            className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-5"
+            aria-busy={availability.isPlaceholderData}
+            className={
+              'grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-5' +
+              (availability.isPlaceholderData ? ' opacity-50' : '')
+            }
           >
             {day.slots.map((slot) => (
               <button
@@ -319,8 +323,12 @@ export function TimeStep(props: {
                 type="button"
                 role="radio"
                 aria-checked={false}
+                // While the next day (or person) loads, these are still the
+                // PREVIOUS answer's times: shown so the grid does not jump,
+                // but not bookable — picking one would book the other day.
+                disabled={availability.isPlaceholderData}
                 onClick={() => props.onSelect(slot)}
-                className="border-border/70 hover:border-primary hover:bg-primary hover:text-primary-foreground min-h-11 rounded-xl border text-sm font-medium tabular-nums transition-colors"
+                className="disabled:pointer-events-none border-border/70 hover:border-primary hover:bg-primary hover:text-primary-foreground min-h-11 rounded-xl border text-sm font-medium tabular-nums transition-colors"
               >
                 {wallTime(slot.startAt)}
               </button>
@@ -329,7 +337,7 @@ export function TimeStep(props: {
         </div>
       ) : (
         <Empty>
-          {day?.unavailableReason ? REASON[day.unavailableReason] : t('No times left on this day.')}{' '}
+          {day?.unavailableReason ? t(REASON[day.unavailableReason]) : t('No times left on this day.')}{' '}
           {t('Try another date.')}
         </Empty>
       )}

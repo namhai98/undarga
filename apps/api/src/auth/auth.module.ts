@@ -16,6 +16,7 @@ import { IdentityRepository } from './identity.repository';
 import { PasswordService } from './password.service';
 import { SessionCookieService } from './session-cookie.service';
 import { SessionDenyList } from './session-deny-list';
+import { LoginAttemptsService } from './login-attempts.service';
 import { TokenHashService } from './token-hash.service';
 import { TokenService } from './token.service';
 
@@ -44,6 +45,7 @@ import { TokenService } from './token.service';
     TokenService,
     TokenHashService,
     SessionDenyList,
+    LoginAttemptsService,
     SessionCookieService,
     JwtAuthGuard,
   ],
@@ -52,6 +54,7 @@ import { TokenService } from './token.service';
     TokenService,
     TokenHashService,
     SessionDenyList,
+    LoginAttemptsService,
     JwtAuthGuard,
     // Exported for the invitation flow, which has to create and activate
     // accounts. Duplicating either would be worse: a second account-creation

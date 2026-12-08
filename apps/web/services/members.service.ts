@@ -31,9 +31,22 @@ export interface Invitation {
 }
 
 export interface CreatedInvitation extends Invitation {
-  /** Shown once, never again: the server keeps only a hash of it. */
-  token: string;
+  /** Whether the link was emailed to the invited address. */
+  delivery?: 'EMAILED' | 'NOT_SENT';
+  /**
+   * Development and test servers only. In production the link goes to the
+   * invited mailbox and is never returned to the person who created it.
+   */
+  token?: string;
   acceptUrl?: string;
+}
+
+/** The link to show, when this server returns one at all (never in production). */
+export function invitationLink(invitation: { token?: string; acceptUrl?: string }): string | null {
+  if (invitation.acceptUrl) return invitation.acceptUrl;
+  if (!invitation.token) return null;
+  const origin = typeof window === 'undefined' ? '' : window.location.origin;
+  return `${origin}/invitations/accept?token=${encodeURIComponent(invitation.token)}`;
 }
 
 /**
@@ -62,6 +75,10 @@ export const membersService = {
 
   invite: (companyId: string, email: string, roleKeys: string[]) =>
     apiClient.post<CreatedInvitation>('/members/invitations', { email, roleKeys }, { companyId }),
+
+  /** Issue a new link (the old one stops working) and email it again. */
+  resendInvitation: (companyId: string, invitationId: string) =>
+    apiClient.post<CreatedInvitation>(`/members/invitations/${invitationId}/rotate`, {}, { companyId }),
 
   revokeInvitation: (companyId: string, invitationId: string) =>
     apiClient.delete<void>(`/members/invitations/${invitationId}`, { companyId }),

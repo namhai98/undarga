@@ -77,7 +77,9 @@ export class CalendarSyncService {
         status: 'RUNNING',
         lockedAt: { lt: new Date(now.getTime() - STALE_RUNNING_MS) },
       },
-      data: { status: 'PENDING', lockedAt: null },
+      // Counted as an attempt: a job that takes the process down every time
+      // it runs must run out of attempts like any other failing job.
+      data: { status: 'PENDING', lockedAt: null, attempts: { increment: 1 } },
     });
 
     const due = await this.platformDb.calendarSyncJob.findMany({
@@ -373,6 +375,13 @@ export class CalendarSyncService {
           }),
         );
         await this.db.runInCompany(connection.companyId, async (tx) => {
+          // First, for its row lock: two instances refreshing the same
+          // connection then run one after the other, and the second one's
+          // delete sees the first one's blocks instead of duplicating them.
+          await tx.calendarConnection.updateMany({
+            where: { id: connection.id, companyId: connection.companyId },
+            data: { updatedAt: new Date() },
+          });
           await tx.calendarBusyBlock.deleteMany({
             where: { companyId: connection.companyId, connectionId: connection.id },
           });

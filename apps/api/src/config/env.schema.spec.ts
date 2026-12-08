@@ -16,9 +16,14 @@ const production = {
   REDIS_REQUIRED: 'true',
   CORS_ORIGINS: 'https://app.undarga.mn',
   TRUST_PROXY: '1',
+  WEB_APP_URL: 'https://app.undarga.mn',
+  API_PUBLIC_URL: 'https://api.undarga.mn',
   STORAGE_DRIVER: 'local',
   PLATFORM_MFA_REQUIRED: 'true',
   SECRETS_ENCRYPTION_KEY: Buffer.alloc(32, 9).toString('base64'),
+  EMAIL_PROVIDER: 'sendgrid',
+  SENDGRID_API_KEY: 'SG.spec-only-not-a-real-key',
+  EMAIL_FROM_ADDRESS: 'no-reply@undarga.mn',
 };
 
 function configFor(env: Record<string, unknown>): AppConfig {
@@ -32,12 +37,59 @@ describe('environment validation (security)', () => {
     expect(() => validateEnv(production)).not.toThrow();
   });
 
+  it('refuses production without the addresses its links are built from, or over http', () => {
+    for (const key of ['WEB_APP_URL', 'API_PUBLIC_URL'] as const) {
+      const { [key]: _omitted, ...without } = production;
+      expect(() => validateEnv(without)).toThrow(new RegExp(`${key} is required in production`));
+      expect(() => validateEnv({ ...production, [key]: 'http://app.undarga.mn' })).toThrow(
+        new RegExp(`${key} must be https`),
+      );
+    }
+    // Development still starts with neither.
+    expect(() => validateEnv(base)).not.toThrow();
+  });
+
+  it('refuses production until TRUST_PROXY is stated, either way', () => {
+    const { TRUST_PROXY: _omitted, ...without } = production;
+    expect(() => validateEnv(without)).toThrow(/TRUST_PROXY must be set in production/);
+    expect(() => validateEnv({ ...production, TRUST_PROXY: 'false' })).not.toThrow();
+  });
+
+  it('refuses production while any secret still holds a template placeholder', () => {
+    // Both spellings are public: .env.example and .env.production.example.
+    for (const [key, value] of [
+      ['JWT_ACCESS_SECRET', 'CHANGE_ME_AT_LEAST_32_RANDOM_CHARACTERS'],
+      ['JWT_ACCESS_SECRET', 'change-me-please-this-is-long-enough-000'],
+      ['TOKEN_HASH_PEPPER', 'CHANGE_ME_AT_LEAST_16_RANDOM_CHARACTERS'],
+      ['PAYMENT_SIGNING_SECRET', 'CHANGE_ME_AT_LEAST_32_RANDOM_CHARACTERS'],
+      ['DATABASE_URL', 'postgresql://app_tenant:CHANGE_ME@db.internal:5432/x'],
+      ['PLATFORM_DATABASE_URL', 'postgresql://app_platform:CHANGE_ME@db.internal:5432/x'],
+      ['REDIS_URL', 'rediss://:CHANGE_ME@redis.internal:6379/0'],
+    ] as const) {
+      expect(() => validateEnv({ ...production, [key]: value })).toThrow(
+        new RegExp(`${key} still holds a placeholder`),
+      );
+    }
+    // Development keeps working with the example file as shipped.
+    expect(() =>
+      validateEnv({ ...base, JWT_ACCESS_SECRET: 'change-me-please-this-is-long-enough-000' }),
+    ).not.toThrow();
+  });
+
   it('refuses production without platform MFA, or without the key that seals it', () => {
     expect(() => validateEnv({ ...production, PLATFORM_MFA_REQUIRED: 'false' })).toThrow(
       /PLATFORM_MFA_REQUIRED/,
     );
     const { SECRETS_ENCRYPTION_KEY: _key, ...withoutKey } = production;
     expect(() => validateEnv(withoutKey)).toThrow(/SECRETS_ENCRYPTION_KEY/);
+  });
+
+  it('refuses production without a mail provider: links are emailed, never returned', () => {
+    const { EMAIL_PROVIDER: _omitted, ...without } = production;
+    expect(() => validateEnv(without)).toThrow(/EMAIL_PROVIDER must name a real mail provider/);
+    for (const value of ['none', 'log', 'mock']) {
+      expect(() => validateEnv({ ...production, EMAIL_PROVIDER: value })).toThrow(/EMAIL_PROVIDER/);
+    }
   });
 
   it('refuses switching rate limiting off in production', () => {

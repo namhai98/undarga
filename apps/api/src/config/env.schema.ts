@@ -131,6 +131,13 @@ export const envSchema = z.object({
    * Useful locally; must be true in production, which is enforced below.
    */
   REDIS_REQUIRED: bool(false),
+  /**
+   * Confirm EVERY authenticated request against its session row, not only
+   * operators and writes. Costs one primary-key read per request; closes the
+   * last window in which a replica that cannot reach Redis has revoked a
+   * session another replica still answers from Redis.
+   */
+  SESSION_REVOCATION_STRICT: bool(false),
 
   // --- auth ----------------------------------------------------------------
   JWT_ACCESS_SECRET: z.string().min(32, 'JWT_ACCESS_SECRET must be at least 32 characters'),
@@ -448,6 +455,16 @@ export function validateEnv(raw: Record<string, unknown>): Env {
 
   // --- production-only ------------------------------------------------------
   if (env.NODE_ENV === 'production') {
+    // Invitation links, password resets and customer sign-in codes are
+    // DELIVERED by email and by nothing else: no API response carries them in
+    // production. Without a provider nobody could be invited or recover an
+    // account, and the pressure would be to hand links out another way.
+    if (env.EMAIL_PROVIDER === undefined || env.EMAIL_PROVIDER === 'none') {
+      problems.push(
+        'EMAIL_PROVIDER must name a real mail provider in production (sendgrid): invitation ' +
+          'links, password resets and sign-in codes are sent by email and never returned by the API.',
+      );
+    }
     for (const key of ['EMAIL_PROVIDER', 'SMS_PROVIDER', 'PUSH_PROVIDER'] as const) {
       const value = env[key];
       if (value === 'log' || value === 'mock') {
@@ -474,11 +491,36 @@ export function validateEnv(raw: Record<string, unknown>): Env {
           'transaction-scoped, so session pooling leaks tenant context between requests.',
       );
     }
-    if (env.JWT_ACCESS_SECRET.includes('change-me')) {
-      problems.push('JWT_ACCESS_SECRET still holds its development placeholder value.');
+    // Every value that is a credential, or carries one. The templates ship
+    // `change-me…` (.env.example) and `CHANGE_ME…` (.env.production.example),
+    // and both are public, so a value still holding either is a known secret.
+    for (const key of PLACEHOLDER_CHECKED_KEYS) {
+      const value = env[key];
+      if (typeof value === 'string' && PLACEHOLDER_PATTERN.test(value)) {
+        problems.push(`${key} still holds a placeholder value from the example file.`);
+      }
     }
-    if (env.TOKEN_HASH_PEPPER.includes('change-me')) {
-      problems.push('TOKEN_HASH_PEPPER still holds its development placeholder value.');
+    // The addresses the API puts in what it sends out: invitation, verification
+    // and password-reset links (WEB_APP_URL), file and callback URLs
+    // (API_PUBLIC_URL). Unset, the first is an empty link and the second falls
+    // back to http://localhost — both of which look fine until a customer
+    // clicks one.
+    for (const key of ['WEB_APP_URL', 'API_PUBLIC_URL'] as const) {
+      const value = env[key];
+      if (!value) {
+        problems.push(`${key} is required in production: links sent to users are built from it.`);
+      } else if (!value.startsWith('https://')) {
+        problems.push(`${key} must be https:// in production.`);
+      }
+    }
+    // Said out loud, whichever it is. Behind a load balancer with this unset,
+    // every request appears to come from the balancer: per-IP rate limits then
+    // limit everyone at once, and audit rows record the balancer's address.
+    if (env.TRUST_PROXY === undefined) {
+      problems.push(
+        'TRUST_PROXY must be set in production: the number of proxies in front of the API ' +
+          '(e.g. 1), or false when clients connect to it directly.',
+      );
     }
     if (!env.REDIS_REQUIRED) {
       problems.push(
@@ -522,6 +564,23 @@ export function validateEnv(raw: Record<string, unknown>): Env {
 
   return env;
 }
+
+const PLACEHOLDER_PATTERN = /change[-_ ]?me/i;
+
+const PLACEHOLDER_CHECKED_KEYS = [
+  'JWT_ACCESS_SECRET',
+  'TOKEN_HASH_PEPPER',
+  'SECRETS_ENCRYPTION_KEY',
+  'PAYMENT_SIGNING_SECRET',
+  'DATABASE_URL',
+  'PLATFORM_DATABASE_URL',
+  'REDIS_URL',
+  'S3_ACCESS_KEY',
+  'S3_SECRET_KEY',
+  'SENDGRID_API_KEY',
+  'TWILIO_AUTH_TOKEN',
+  'QPAY_CLIENT_SECRET',
+] as const satisfies ReadonlyArray<keyof Env>;
 
 /** The comma-separated CORS_ORIGINS list, trimmed. */
 export function corsOrigins(raw: string): string[] {

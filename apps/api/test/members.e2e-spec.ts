@@ -242,6 +242,16 @@ describe('members', () => {
       await post(admin.token, { name: 'Typo', permissions: ['no:such'] }).expect(400);
     });
 
+    it('refuses to delete a role carrying permissions the actor does not hold', async () => {
+      await post(ownerA, { name: 'Remover', permissions: ['member:remove'] }).expect(201);
+      // ADMIN manages roles but is denied member:remove.
+      const admin = await member(SYSTEM_ROLES.ADMIN);
+      const res = await as(admin.token).del('/roles/C_REMOVER').expect(403);
+      expect(res.body.error.code).toBe('PRIVILEGE_ESCALATION_BLOCKED');
+      const roles = await as(ownerA).get('/roles').expect(200);
+      expect(roles.body.data.items.some((r: { key: string }) => r.key === 'C_REMOVER')).toBe(true);
+    });
+
     it('deletes an unused role', async () => {
       await post(ownerA, { name: 'Temp', permissions: ['customer:read'] }).expect(201);
       await request(http)

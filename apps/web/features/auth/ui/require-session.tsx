@@ -44,7 +44,8 @@ export function RequireSession({ children }: { children: ReactNode }) {
 
     // Remember where they were headed. A user who deep-links into the app,
     // signs in, and lands on a generic dashboard has to navigate twice.
-    router.replace(`/login?next=${encodeURIComponent(pathname)}`);
+    // With its query: /calendar?date=… without the date is another page.
+    router.replace(`/login?next=${encodeURIComponent(pathname + window.location.search)}`);
   }, [status, pathname, router]);
 
   // `loading` must render a placeholder, never the login screen and never the

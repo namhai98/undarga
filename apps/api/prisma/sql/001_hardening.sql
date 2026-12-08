@@ -648,8 +648,34 @@ CREATE POLICY customer_identity_via_profile ON customer_identity FOR SELECT
      WHERE cc.customer_identity_id = customer_identity.id
        AND cc.company_id = current_company_id()
   ));
--- Tenants may never write the global identity.
-REVOKE INSERT, UPDATE, DELETE ON customer_identity FROM app_tenant;
+
+-- 8e-bis. LEAST PRIVILEGE BY COLUMN.
+--
+--     The policies above decide WHICH rows a tenant connection may read: the
+--     accounts of its own members, the identities of its own customers. They
+--     say nothing about which COLUMNS, and the blanket table grant in section 1
+--     handed over all of them — so any tenant query (or an injection into one)
+--     could read a colleague's password hash, MFA secret and lockout state.
+--
+--     The table privilege is withdrawn and replaced with SELECT on exactly the
+--     columns the tenant side displays: who the person is and whether the
+--     account is usable. Credentials are read only on the platform connection
+--     (IdentityRepository), which is unaffected.
+--
+--     RLS still applies on top: a column grant widens nothing, it only narrows.
+--     Must stay AFTER the `GRANT ... ON ALL TABLES` in section 1, which is
+--     re-applied on every run. scripts/verify-hardening.js (check 7) fails the
+--     deploy if a new column is ever readable without being listed here.
+REVOKE ALL ON user_account FROM app_tenant;
+GRANT SELECT (id, email, full_name, phone, locale, status, email_verified_at,
+              created_at, updated_at, deleted_at)
+   ON user_account TO app_tenant;
+
+-- Tenants may never write the global identity, nor read its credential.
+REVOKE ALL ON customer_identity FROM app_tenant;
+GRANT SELECT (id, email, phone, full_name, locale, status, email_verified_at,
+              phone_verified_at, created_at, updated_at)
+   ON customer_identity TO app_tenant;
 
 -- 8f. Reference and plan data: readable by all, written only by migrations.
 DO $$
@@ -782,8 +808,14 @@ CREATE TRIGGER appointment_bump_version
 --
 -- Only the partition helper remains here.
 
+-- SECURITY DEFINER: the API calls this on a timer (AuditPartitionService) so
+-- that next month's partition exists before next month does, and the API's
+-- roles cannot create tables. The function runs as its owner — the role that
+-- applies this file and owns audit_log — and does exactly one thing, on a name
+-- it builds itself. `search_path` is pinned so nothing a caller sets can
+-- redirect it.
 CREATE OR REPLACE FUNCTION ensure_audit_partition(target date) RETURNS void
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
   start_date date := date_trunc('month', target)::date;
   end_date   date := (date_trunc('month', target) + interval '1 month')::date;
@@ -808,8 +840,18 @@ BEGIN
   EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', part_name);
 END $$;
 
-SELECT ensure_audit_partition(CURRENT_DATE);
-SELECT ensure_audit_partition((CURRENT_DATE + interval '1 month')::date);
+REVOKE ALL ON FUNCTION ensure_audit_partition(date) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ensure_audit_partition(date) TO app_platform;
+
+-- This month and the twelve after it. A row for a month with no partition is
+-- REJECTED, and the audit writer swallows its own failures by design — so a
+-- missing partition does not break a request, it silently stops the audit
+-- trail. The API keeps extending this window while it runs
+-- (AuditPartitionService); a year's head start means a deployment where that
+-- job is off, or failing, has a long time to notice (verify-hardening.js
+-- fails when fewer than two months are left).
+SELECT ensure_audit_partition((date_trunc('month', CURRENT_DATE) + make_interval(months => m))::date)
+  FROM generate_series(0, 12) AS m;
 
 
 -- -----------------------------------------------------------------------------
@@ -847,6 +889,17 @@ CREATE OR REPLACE VIEW appointment_payment_drift AS
     LEFT JOIN payment p ON p.appointment_id = a.id AND p.company_id = a.company_id
    GROUP BY a.company_id, a.id, a.paid_minor
   HAVING a.paid_minor <> COALESCE(SUM(p.amount_minor) FILTER (WHERE p.status = 'SUCCEEDED'), 0);
+
+-- A view runs with its OWNER's rights by default, so these three would read
+-- every company's rows for anyone allowed to select from them — and the blanket
+-- GRANT in section 1 covers views as well as tables. They are operator tools:
+-- make them obey the caller's row-level security, and take them away from the
+-- request-path role altogether.
+ALTER VIEW unbalanced_journals SET (security_invoker = true);
+ALTER VIEW gift_card_balance_drift SET (security_invoker = true);
+ALTER VIEW appointment_payment_drift SET (security_invoker = true);
+REVOKE ALL ON unbalanced_journals, gift_card_balance_drift, appointment_payment_drift
+  FROM app_tenant;
 
 -- CI guard: every tenant table must have RLS enabled and a policy.
 CREATE OR REPLACE VIEW tables_missing_rls AS

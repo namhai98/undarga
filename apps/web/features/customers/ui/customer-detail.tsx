@@ -1,5 +1,7 @@
 'use client';
 
+import { useBusinessTimezone } from '@/features/companies';
+import { formatInZone } from '@/lib/zoned';
 import { formatMoney } from '@undarga/shared';
 import { ArrowLeft, Loader2 } from 'lucide-react';
 import Link from 'next/link';
@@ -275,6 +277,8 @@ function AppointmentHistory({ customerId }: { customerId: string }) {
   const t = useT();
   const appointments = useCustomerAppointments(customerId);
   const items = appointments.data?.items ?? [];
+  // The business's clock, not the device's: staff read these to customers.
+  const timezone = useBusinessTimezone();
 
   return (
     <Card>
@@ -336,7 +340,7 @@ function AppointmentHistory({ customerId }: { customerId: string }) {
                 {items.map((appointment) => (
                   <tr key={appointment.id} className="border-border/40 border-b last:border-0">
                     <td className="py-2 pr-3 whitespace-nowrap">
-                      {new Date(appointment.startsAt).toLocaleString()}
+                      {formatInZone(appointment.startsAt, timezone)}
                     </td>
                     <td className="text-muted-foreground py-2 pr-3 font-mono text-xs">
                       {appointment.appointmentNumber}

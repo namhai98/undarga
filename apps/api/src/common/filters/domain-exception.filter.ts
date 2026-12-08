@@ -38,6 +38,11 @@ export class DomainExceptionFilter implements ExceptionFilter {
       this.logger.warn(logMessage);
     }
 
+    const retryAfter = body.error.details?.retryAfterSeconds;
+    if (status === 429 && typeof retryAfter === 'number') {
+      response.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfter))));
+    }
+
     response.status(status).json(body);
   }
 

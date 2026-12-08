@@ -143,7 +143,14 @@ export const employeesService = {
     apiClient.post<{
       employeeId: string;
       userAccountId: string;
-      invitation: { id: string; token: string; acceptUrl?: string; expiresAt: string };
+      invitation: {
+        id: string;
+        expiresAt: string;
+        delivery?: 'EMAILED' | 'NOT_SENT';
+        /** Development and test servers only; see `invitationLink`. */
+        token?: string;
+        acceptUrl?: string;
+      };
     }>(`/companies/${companyId}/employees/${employeeId}/account`, { email, roleKeys }),
 
   unlinkAccount: (companyId: string, employeeId: string) =>

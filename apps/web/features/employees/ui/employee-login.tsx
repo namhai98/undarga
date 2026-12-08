@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label';
 import { useCan } from '@/features/auth';
 import { useMemberRoles } from '@/features/members';
 import type { EmployeeDetail } from '@/services/employees.service';
+import { invitationLink } from '@/services/members.service';
 import { useEmployeeAccount } from '../api/use-employees';
 import { errorText, selectClass } from './shared';
 import { useT } from '@/lib/i18n';
@@ -31,10 +32,8 @@ export function EmployeeLogin({ employee }: { employee: EmployeeDetail }) {
   const items = roles.data?.items ?? [];
   const chosen = role || items.find((r) => r.key === 'EMPLOYEE')?.key || items[0]?.key || '';
   const invitation = link.data?.invitation;
-  const inviteLink = invitation
-    ? (invitation.acceptUrl ??
-      `${typeof window === 'undefined' ? '' : window.location.origin}/invitations/accept?token=${encodeURIComponent(invitation.token)}`)
-    : null;
+  // Null in production: the link is emailed to them and never shown here.
+  const inviteLink = invitation ? invitationLink(invitation) : null;
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -127,6 +126,17 @@ export function EmployeeLogin({ employee }: { employee: EmployeeDetail }) {
           </p>
         )}
 
+        {invitation && !inviteLink ? (
+          invitation.delivery === 'NOT_SENT' ? (
+            <p role="alert" className="text-destructive">
+              {t('The login was created, but the invitation email could not be sent. Send a new link from Members.')}
+            </p>
+          ) : (
+            <p role="status" className="border-border/60 rounded-lg border p-3">
+              {t('An invitation link was emailed to them. Only they can open it.')}
+            </p>
+          )
+        ) : null}
         {inviteLink ? (
           <div role="status" className="border-border/60 grid gap-2 rounded-lg border p-3">
             <p>{t('Send this link to them. It is shown only now.')}</p>
